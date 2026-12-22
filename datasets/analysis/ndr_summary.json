@@ -1,0 +1,68 @@
+{
+  "source_file": "ndr_events.jsonl",
+  "total_lines": 2000,
+  "valid_records": 2000,
+  "malformed_records": 0,
+  "malformed_details": [],
+  "unique_awb_count": 2000,
+  "duplicate_awb_count": 0,
+  "unique_ndr_id_count": 2000,
+  "duplicate_ndr_id_count": 0,
+  "exact_duplicate_records": 0,
+  "brand_count": 10,
+  "brand_distribution": {
+    "The Souled Store": 232,
+    "Bombay Shaving Co": 215,
+    "boAt": 201,
+    "Lenskart Lite": 201,
+    "Sugar Cosmetics": 200,
+    "Snitch": 199,
+    "Wakefit": 198,
+    "Bewakoof": 196,
+    "Plum": 194,
+    "Mamaearth": 164
+  },
+  "ndr_reason_distribution": {
+    "CUSTOMER_NOT_REACHABLE": 757,
+    "ADDRESS_ISSUE": 462,
+    "FUTURE_DELIVERY_REQUESTED": 270,
+    "CUSTOMER_REFUSED": 266,
+    "COD_NOT_READY": 245
+  },
+  "payment_mode_distribution": {
+    "COD": 2000
+  },
+  "attempt_no_distribution": {
+    "1": 985,
+    "2": 1015
+  },
+  "customer_language_distribution": {
+    "hi": 675,
+    "__NULL_OR_MISSING__": 613,
+    "en": 452,
+    "ta": 260
+  },
+  "missing_field_counts": {
+    "ndr_id": 0,
+    "awb": 0,
+    "brand": 0,
+    "reason_code": 0,
+    "courier_remark": 0,
+    "attempt_no": 0,
+    "attempted_at": 0,
+    "payment_mode": 0,
+    "cod_amount": 0,
+    "customer.name": 0,
+    "customer.phone": 0,
+    "customer.preferred_language": 613,
+    "address.line1": 0,
+    "address.city": 0,
+    "address.pincode": 0,
+    "items": 0
+  },
+  "date_range": {
+    "min_attempted_at": "2026-12-11T18:35:24.295Z",
+    "max_attempted_at": "2026-12-16T18:30:18.719Z",
+    "timestamp_count": 2000
+  }
+}

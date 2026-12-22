@@ -1,0 +1,48 @@
+{
+  "pii_redaction_policy": "No customer names, phone numbers, street addresses, or message contents are included in this report.",
+  "ndr_events": {
+    "total_lines": 2000,
+    "valid_records": 2000,
+    "malformed_records": 0,
+    "malformed_details": [],
+    "duplicate_awb_count": 0,
+    "duplicate_ndr_id_count": 0,
+    "exact_duplicate_records": 0,
+    "missing_field_counts": {
+      "ndr_id": 0,
+      "awb": 0,
+      "brand": 0,
+      "reason_code": 0,
+      "courier_remark": 0,
+      "attempt_no": 0,
+      "attempted_at": 0,
+      "payment_mode": 0,
+      "cod_amount": 0,
+      "customer.name": 0,
+      "customer.phone": 0,
+      "customer.preferred_language": 613,
+      "address.line1": 0,
+      "address.city": 0,
+      "address.pincode": 0,
+      "items": 0
+    }
+  },
+  "sample_conversations": {
+    "total_lines": 300,
+    "valid_records": 300,
+    "malformed_records": 0,
+    "malformed_details": [],
+    "duplicate_conversation_id_count": 0,
+    "exact_duplicate_records": 0,
+    "missing_field_counts": {
+      "conversation_id": 0,
+      "reason_code": 0,
+      "language": 0,
+      "city": 0,
+      "brand": 0,
+      "customer_turns": 0,
+      "gold": 0,
+      "gold.action": 0
+    }
+  }
+}

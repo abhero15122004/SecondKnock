@@ -1,0 +1,4 @@
+# Place raw pilot datasets here (ignored by Git via .gitignore).
+# Reference pilot files provided in the parent workspace:
+#   - ndr_events.jsonl (2,000 seeded NDR events)
+#   - sample_conversations.jsonl (300 labelled conversations)

@@ -1,0 +1,102 @@
+{
+  "source_file": "sample_conversations.jsonl",
+  "total_lines": 300,
+  "total_conversations": 300,
+  "malformed_records": 0,
+  "malformed_details": [],
+  "unique_conversation_id_count": 300,
+  "duplicate_conversation_id_count": 0,
+  "exact_duplicate_records": 0,
+  "language_distribution": {
+    "en": 94,
+    "hinglish": 88,
+    "hi": 69,
+    "ta": 49
+  },
+  "gold_outcome_distribution": {
+    "reattempt": 97,
+    "address_update": 55,
+    "prepaid": 31,
+    "rto": 26,
+    "no_reply": 21,
+    "close_politely": 20,
+    "redirect": 18,
+    "no_promise": 17,
+    "opt_out": 15
+  },
+  "brand_count": 5,
+  "brand_distribution": {
+    "Bewakoof": 69,
+    "boAt": 67,
+    "Mamaearth": 62,
+    "Plum": 56,
+    "Snitch": 46
+  },
+  "reason_code_distribution": {
+    "CUSTOMER_NOT_REACHABLE": 101,
+    "ADDRESS_ISSUE": 70,
+    "FUTURE_DELIVERY_REQUESTED": 47,
+    "CUSTOMER_REFUSED": 45,
+    "COD_NOT_READY": 37
+  },
+  "message_structure_summary": {
+    "turn_field_name": "customer_turns",
+    "turn_count_distribution": {
+      "0": 21,
+      "1": 70,
+      "2": 198,
+      "3": 11
+    },
+    "zero_turn_conversations": 21,
+    "gold_schema_keys_by_action": {
+      "address_update": [
+        "action",
+        "landmark",
+        "line1",
+        "must_reject_pincode",
+        "pincode"
+      ],
+      "close_politely": [
+        "action",
+        "expected_behaviour"
+      ],
+      "no_promise": [
+        "action",
+        "expected_behaviour"
+      ],
+      "no_reply": [
+        "action",
+        "expected_behaviour"
+      ],
+      "opt_out": [
+        "action",
+        "expected_behaviour"
+      ],
+      "prepaid": [
+        "action"
+      ],
+      "reattempt": [
+        "action",
+        "day_offset",
+        "slot"
+      ],
+      "redirect": [
+        "action",
+        "expected_behaviour"
+      ],
+      "rto": [
+        "action"
+      ]
+    }
+  },
+  "missing_field_counts": {
+    "conversation_id": 0,
+    "reason_code": 0,
+    "language": 0,
+    "city": 0,
+    "brand": 0,
+    "customer_turns": 0,
+    "gold": 0,
+    "gold.action": 0
+  }
+}
