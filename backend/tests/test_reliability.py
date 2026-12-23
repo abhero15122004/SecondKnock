@@ -47,6 +47,9 @@ class FakeCollection:
             found.sort(key=lambda doc: doc[sort[0][0]], reverse=sort[0][1] < 0)
         return copy.deepcopy(found[0]) if found else None
 
+    async def count_documents(self, query):
+        return len(self._find(query))
+
     async def insert_one(self, doc):
         for field in ("_id", "idempotency_key"):
             if field in doc and self._find({field: doc[field]}):

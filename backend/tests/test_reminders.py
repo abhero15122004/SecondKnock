@@ -43,6 +43,9 @@ class FakeCollection:
         await asyncio.sleep(0)
         return copy.deepcopy(next(iter(self._find(query)), None))
 
+    async def count_documents(self, query):
+        return len(self._find(query))
+
     async def insert_one(self, doc):
         await asyncio.sleep(0)
         if "_id" in doc and self._find({"_id": doc["_id"]}):
@@ -308,3 +311,18 @@ def test_tasks_run_with_their_own_database(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setattr(celery_app, "send_task", lambda *args, **options: None)
     assert reminders.send_reminder_task.apply(args=["C1"]).get() == "sent"
     assert voice_fallback.voice_fallback_task.apply(args=["C1"]).get() == "called"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replied_after", [False, True])
+async def test_replies_are_ordered_even_with_equal_timestamps(replied_after: bool) -> None:
+    h = Harness()
+    await h.schedule()
+    h.reply()
+    await cancel_reminder(h.db, "C1", "customer_replied")
+    await h.schedule()
+    if replied_after:
+        h.reply()
+    for message in h.db["messages"].docs:
+        message["created_at"] = h.reminder["created_at"]
+    assert await h.remind() == ("cancelled" if replied_after else "sent")

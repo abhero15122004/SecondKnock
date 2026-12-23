@@ -62,17 +62,25 @@ def block_reason(conversation: dict[str, Any] | None) -> str | None:
     return status if status in ("resolved", "closed") else None
 
 
+async def _count_replies(database: AsyncDatabase, conversation_id: str) -> int:
+    return await database["messages"].count_documents(
+        {"conversation_id": conversation_id, "role": "customer"}
+    )
+
+
 async def contact_block_reason(
-    database: AsyncDatabase, conversation_id: str, since: datetime
+    database: AsyncDatabase, conversation_id: str, reminder: dict[str, Any]
 ) -> str | None:
-    """Like block_reason, and also blocks if the customer has replied since `since`."""
+    """Like block_reason, and also blocks if the customer replied after the reminder was scheduled.
+
+    Replies are counted, not compared by time: two events can share a timestamp,
+    most often on Windows, where the clock moves in steps of about 16 ms.
+    """
     conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
     if reason := block_reason(conversation):
         return reason
-    reply = await database["messages"].find_one(
-        {"conversation_id": conversation_id, "role": "customer", "created_at": {"$gte": since}}
-    )
-    return "customer_replied" if reply else None
+    replied = await _count_replies(database, conversation_id) > reminder.get("replies_seen", 0)
+    return "customer_replied" if replied else None
 
 
 async def enqueue_task(name: str, conversation_id: str, when: datetime, *extra: str) -> None:
@@ -117,6 +125,7 @@ async def schedule_reminder(
     due_at = next_contact_time(now + delay)
     due_at = due_at.replace(microsecond=due_at.microsecond // 1000 * 1000)  # MongoDB keeps milliseconds
     reminders, key = database["reminders"], reminder_id(conversation_id)
+    replies_seen = await _count_replies(database, conversation_id)
     try:
         await reminders.insert_one(
             {
@@ -126,6 +135,7 @@ async def schedule_reminder(
                 "status": "scheduled",
                 "attempt_number": 1,
                 "due_at": due_at,
+                "replies_seen": replies_seen,
                 "metadata": {},
                 "created_at": now,
                 "updated_at": now,
@@ -138,8 +148,8 @@ async def schedule_reminder(
                 "$set": {
                     "status": "scheduled",
                     "due_at": due_at,
+                    "replies_seen": replies_seen,  # so earlier replies do not cancel it
                     "metadata": {},
-                    "created_at": now,  # replies are counted from here, so older ones do not cancel it
                     "updated_at": now,
                 }
             },
@@ -208,7 +218,7 @@ async def send_reminder(
         await reminders.update_one(query, {"$set": changes})
         return status
 
-    if reason := await contact_block_reason(database, conversation_id, reminder["created_at"]):
+    if reason := await contact_block_reason(database, conversation_id, reminder):
         return await finish("cancelled", **{"metadata.reason": reason})
     conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
     text = REMINDER_TEXTS.get(conversation.get("language"), REMINDER_TEXTS["en"])
@@ -218,7 +228,6 @@ async def send_reminder(
         logger.warning("reminder failed for %s: %s", conversation_id, type(exc).__name__)
         return await finish("failed", **{"metadata.reason": type(exc).__name__})
 
-    # `started` is before the send, so an instant reply still counts as a reply.
     status = await finish("sent", sent_at=started)
     await enqueue_voice(conversation_id, next_contact_time(datetime.now(timezone.utc) + VOICE_DELAY))
     if reminder.get("awb"):

@@ -40,7 +40,7 @@ async def run_voice_fallback(
         await reminders.update_one(query, {"$set": changes})
         return status
 
-    if reason := await contact_block_reason(database, conversation_id, reminder["sent_at"]):
+    if reason := await contact_block_reason(database, conversation_id, reminder):
         return await finish("cancelled", **{"metadata.voice_reason": reason})
     awb = reminder.get("awb")
     try:

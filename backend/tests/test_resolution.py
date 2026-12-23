@@ -302,3 +302,14 @@ async def test_with_real_client_key_reaches_tms() -> None:
     run = Harness(TMSClient("http://tms.test", transport=httpx.MockTransport(handler)))
     result = await run.run()
     assert result.confirmed and seen == [result.idempotency_key]
+
+
+@pytest.mark.asyncio
+async def test_switching_back_works_with_equal_timestamps() -> None:
+    run = Harness(FakeTMS())
+    for payload in (REATTEMPT, OTHER_DAY, REATTEMPT, OTHER_DAY):
+        assert not (await run.run(payload=payload)).cached
+        for doc in run.operations.docs:
+            doc["created_at"] = doc["completed_at"] = run.operations.docs[0]["created_at"]
+        assert (await run.run(payload=payload)).cached
+    assert len(set(run.tms.keys)) == 4
