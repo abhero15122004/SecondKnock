@@ -15,7 +15,10 @@ from typing import Any, Dict
 LOG_FORMAT = "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
 
-_PHONE_RE = re.compile(r"(?<!\d)(?:\+?91[-\s]?)?[6-9]\d{9}(?!\d)")
+_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?91[-.\s]?|0)?[6-9]"
+    r"(?:\d{9}|\d{4}[-.\s]\d{5}|\d{2}[-.\s]\d{3}[-.\s]\d{4}|\d{3}[-.\s]\d{3}[-.\s]\d{3})(?!\d)"
+)
 _PINCODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")
 _SENSITIVE_KEYS = frozenset(
     {

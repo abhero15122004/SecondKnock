@@ -1,0 +1,245 @@
+"""Agent turns connected to MongoDB and the TMS (both mocked, with a scripted LLM)."""
+
+import asyncio
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.agent.nodes import Extraction
+from app.agent.prompts import UNCONFIRMED_REPLIES
+from app.agent.safety import IST, guard_outbound_reply
+from app.agent.schemas import ActionType, BrandConfig, Language
+from app.integrations.tms.client import TMSClient, TMSServerError, TMSTimeoutError, TMSValidationError
+from app.services.agent_runner import run_agent_turn
+from app.workers.reminders import schedule_reminder, send_reminder
+from tests.test_reliability import FakeCollection
+
+BRAND = BrandConfig(
+    brand_id="B1", name="Acme", tone="warm", allowed_actions=list(ActionType), languages=list(Language)
+)
+NOW = "2026-12-22T14:00:00+05:30"
+RESCHEDULE = {"intent": "reschedule", "day_offset": 1, "slot": "evening"}
+ADDRESS = {"intent": "address_correction", "address_line1": "[ADDRESS_1]", "city": "Pune", "pincode": "411001"}
+
+
+class Collection(FakeCollection):
+    """Adds the upserts that the save step uses."""
+
+    async def update_one(self, query, update, upsert=False):
+        await asyncio.sleep(0)
+        if upsert and not self._find(query):
+            self.docs.append({**query, **update.get("$set", {}), **update.get("$setOnInsert", {})})
+            return SimpleNamespace(matched_count=0)
+        return await super().update_one(query, update)
+
+
+class Chat:
+    def __init__(self) -> None:
+        self.db = defaultdict(Collection)
+        self.tms = AsyncMock(spec=TMSClient)
+        self.tms.check_pincode.return_value = {"serviceable": True}
+        self.tms.get_shipment.return_value = {"status": "ndr_open"}
+        for write in ("schedule_reattempt", "update_address", "switch_to_prepaid", "mark_rto", "opt_out"):
+            getattr(self.tms, write).return_value = {"ok": True}
+        self.prompts: list[str] = []
+
+    async def say(self, text, intent="other", at=NOW, language="en", **entities):
+        async def llm(messages, schema=None):
+            await asyncio.sleep(0)
+            if schema:
+                return Extraction(language=language, intent=intent, entities=entities)
+            self.prompts.append(messages[0][1])
+            return "Okay."
+
+        return await run_agent_turn(
+            self.db, self.tms, conversation_id="C1", awb="A1", brand_config=BRAND,
+            text=text, timestamp=at, llm=llm,
+        )
+
+    @property
+    def conversation(self):
+        return self.db["conversations"].docs[0]
+
+    @property
+    def writes(self):
+        return [c[0] for c in self.tms.mock_calls if c[0] not in ("get_shipment", "check_pincode")]
+
+
+@pytest.fixture
+def chat():
+    return Chat()
+
+
+# --- 1. Real execution, "done" only when confirmed ---------------------------
+
+
+@pytest.mark.asyncio
+async def test_reschedule_reaches_tms_and_is_confirmed(chat) -> None:
+    result = await chat.say("tomorrow evening", **RESCHEDULE)
+    args = chat.tms.schedule_reattempt.await_args
+    assert args.args == ("A1", "2026-12-23", "evening", "")
+    assert args.kwargs["idempotency_key"] == chat.db["tms_operations"].docs[0]["idempotency_key"]
+    assert result["outcome"].success and result["status"] == "resolved"
+    assert "2026-12-23, evening is confirmed" in chat.prompts[-1]
+    assert chat.conversation["status"] == "resolved"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [TMSTimeoutError("x"), TMSServerError("x"), TMSValidationError("x")])
+async def test_unconfirmed_action_is_never_called_done(chat, error) -> None:
+    chat.tms.schedule_reattempt.side_effect = error
+    result = await chat.say("tomorrow evening", **RESCHEDULE)
+    assert not result["outcome"].success
+    assert result["messages"][-1]["content"] == UNCONFIRMED_REPLIES[Language.EN]
+    assert chat.prompts == []  # the LLM did not write this reply
+    assert chat.conversation["status"] == "escalated" and chat.conversation["human_takeover"]
+    assert len((await chat.say("hello?"))["messages"]) == 3  # a person answers from here
+
+
+@pytest.mark.asyncio
+async def test_lost_response_is_settled_in_the_same_turn(chat) -> None:
+    chat.tms.schedule_reattempt.side_effect = TMSTimeoutError("lost")
+    chat.tms.get_shipment.return_value = {"reattempt": {"date": "2026-12-23", "slot": "evening"}}
+    result = await chat.say("tomorrow evening", **RESCHEDULE)
+    assert result["outcome"].success
+    chat.tms.schedule_reattempt.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_database_error_during_action_is_unconfirmed(chat) -> None:
+    chat.db["tms_operations"].find_one = AsyncMock(side_effect=ConnectionError)
+    result = await chat.say("tomorrow evening", **RESCHEDULE)
+    assert not result["outcome"].success and result["last_error"] == "tool_call:ConnectionError"
+
+
+@pytest.mark.asyncio
+async def test_unserviceable_pincode_asks_for_another(chat) -> None:
+    chat.tms.check_pincode.side_effect = [{"serviceable": False}, {"serviceable": True}]
+    first = await chat.say("It is 12 MG Road, Pune 411001", **ADDRESS)
+    assert first["missing_fields"] == ["pincode"] and first["outcome"] is None
+    assert "pincode_unserviceable" in chat.prompts[-1] and chat.writes == []
+    second = await chat.say("411002", pincode="411002")
+    assert second["outcome"].success
+    assert chat.tms.update_address.await_args.args == ("A1", "12 MG Road", "", "Pune", "411002")
+
+
+# --- 2. Everything the TMS needs is collected ---------------------------------
+
+
+@pytest.mark.asyncio
+async def test_slot_and_city_are_asked_before_any_write(chat) -> None:
+    first = await chat.say("tomorrow", "reschedule", day_offset=1)
+    assert first["missing_fields"] == ["slot"] and chat.writes == []
+    assert (await chat.say("evening", slot="evening"))["outcome"].success
+
+    other = Chat()
+    first = await other.say("12 MG Road 411001", **{**ADDRESS, "city": None})
+    assert first["missing_fields"] == ["city"] and other.writes == []
+    assert (await other.say("Pune", city="Pune"))["outcome"].success
+
+
+@pytest.mark.asyncio
+async def test_bad_date_and_missing_slot_are_asked_together(chat) -> None:
+    result = await chat.say("Sunday", "reschedule", at="2026-12-25T10:00:00", day_offset=2)
+    assert result["missing_fields"] == ["date", "slot"]
+    assert result["validation_result"].errors == ["sunday_not_allowed", "missing_slot"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("yes", ["YES", "haan kar do", "हाँ", "ஆம்"])
+async def test_return_needs_a_yes(chat, yes) -> None:
+    first = await chat.say("I don't want it", "refusal")
+    assert first["missing_fields"] == ["return_confirmation"] and chat.writes == []
+    assert "reply YES" in chat.prompts[-1]
+    assert (await chat.say(yes))["outcome"].action is ActionType.RTO
+    chat.tms.mark_rto.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_return_is_not_made_without_a_yes(chat) -> None:
+    await chat.say("I don't want it", "refusal")
+    assert (await chat.say("I said I don't want it", "refusal"))["missing_fields"] == ["return_confirmation"]
+    assert (await chat.say("ok but don't return it"))["missing_fields"] == ["return_confirmation"]
+    declined = await chat.say("no")
+    assert declined["missing_fields"] == [] and declined["outcome"].action is ActionType.REDIRECT
+    await chat.say("yes")  # no longer an answer to the return question
+    assert chat.writes == []
+    await chat.say("I don't want it", "refusal")
+    assert (await chat.say("ok tomorrow evening", **RESCHEDULE))["outcome"].action is ActionType.REATTEMPT
+    assert chat.writes == ["schedule_reattempt"]
+
+
+# --- 3. Saved where reminders and the dashboard look --------------------------
+
+
+@pytest.mark.asyncio
+async def test_turns_are_saved_once_each(chat) -> None:
+    await chat.say("tomorrow", "reschedule", day_offset=1, language="hinglish")
+    assert (chat.conversation["status"], chat.conversation["language"]) == ("open", "hinglish")
+    assert not chat.conversation["opted_out"] and not chat.conversation["human_takeover"]
+    await chat.say("evening", slot="evening")
+    saved = chat.db["messages"].docs
+    assert [(m["sequence"], m["role"]) for m in saved] == [
+        (0, "customer"), (1, "assistant"), (2, "customer"), (3, "assistant"),
+    ]
+    assert saved[0]["created_at"] == datetime.fromisoformat(NOW)
+    assert len(chat.db["conversations"].docs) == len(chat.db["agent_states"].docs) == 1
+
+
+@pytest.mark.asyncio
+async def test_stop_is_saved_cancels_reminder_and_reaches_tms(chat) -> None:
+    await chat.say("hello")
+    assert await schedule_reminder(chat.db, "C1", enqueue=AsyncMock())
+    result = await chat.say("STOP")
+    assert chat.conversation["opted_out"] and chat.conversation["status"] == "opted_out"
+    assert chat.db["reminders"].docs[0]["metadata"] == {"reason": "opted_out"}
+    assert result["messages"][-1]["role"] == "customer"
+    chat.tms.opt_out.assert_awaited_once()
+    await chat.say("hello?")
+    chat.tms.opt_out.assert_awaited_once()  # served from cache
+
+
+@pytest.mark.asyncio
+async def test_stop_survives_tms_failure_and_is_retried(chat) -> None:
+    chat.tms.opt_out.side_effect = TMSServerError("down")
+    await chat.say("STOP")
+    assert chat.conversation["opted_out"]
+    chat.tms.opt_out.side_effect = None
+    await chat.say("hello?")
+    assert chat.db["tms_operations"].docs[0]["status"] == "SUCCEEDED"
+
+
+@pytest.mark.asyncio
+async def test_customer_reply_prevents_reminder(chat) -> None:
+    await chat.say("hello")
+    await schedule_reminder(chat.db, "C1", enqueue=AsyncMock())
+    await chat.say("I will tell you later", at=(datetime.now(IST) + timedelta(seconds=1)).isoformat())
+    send = AsyncMock()
+    assert await send_reminder(chat.db, "C1", send=send, enqueue_voice=AsyncMock()) == "cancelled"
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_operator_takeover_and_release_are_respected(chat) -> None:
+    await chat.say("hello")
+    chat.conversation["human_takeover"] = True
+    silent = await chat.say("tomorrow evening", **RESCHEDULE)
+    assert silent["messages"][-1]["role"] == "customer" and chat.writes == []
+    assert chat.conversation["human_takeover"]
+    chat.conversation["human_takeover"] = False
+    assert (await chat.say("tomorrow evening", **RESCHEDULE))["outcome"].success
+
+
+@pytest.mark.asyncio
+async def test_parallel_messages_are_not_lost(chat) -> None:
+    await asyncio.gather(chat.say("hello"), chat.say("anyone?"), chat.say("tomorrow evening", **RESCHEDULE))
+    contents = [m["content"] for m in chat.db["messages"].docs if m["role"] == "customer"]
+    assert sorted(contents) == ["anyone?", "hello", "tomorrow evening"]
+
+
+@pytest.mark.parametrize("language", list(Language))
+def test_unconfirmed_replies_are_safe(language) -> None:
+    assert guard_outbound_reply(UNCONFIRMED_REPLIES[language])[0]

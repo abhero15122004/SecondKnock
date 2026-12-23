@@ -1,0 +1,62 @@
+"""Voice-call fallback when the single reminder gets no reply."""
+
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import PyMongoError
+
+from app.services.timeline import TimelineStage, record_stage
+from app.workers.celery_app import celery_app, run_with_database
+from app.workers.reminders import VOICE_TASK, contact_block_reason, reminder_id
+
+logger = logging.getLogger(__name__)
+
+CallFn = Callable[[str, str | None], Awaitable[None]]  # (conversation_id, awb)
+
+
+async def mock_place_call(conversation_id: str, awb: str | None) -> None:
+    """Placeholder until a voice provider is connected. Calls no one."""
+    logger.info("mock voice call for conversation %s", conversation_id)
+
+
+async def run_voice_fallback(
+    database: AsyncDatabase, conversation_id: str, *, place_call: CallFn = mock_place_call
+) -> str:
+    """Call at most once, only after a sent reminder with no reply. Returns the final status."""
+    reminders, query = database["reminders"], {"_id": reminder_id(conversation_id)}
+    claimed = await reminders.update_one(
+        {**query, "status": "sent", "voice_status": None},  # None also matches a missing field
+        {"$set": {"voice_status": "calling", "updated_at": datetime.now(timezone.utc)}},
+    )
+    if not claimed.matched_count:
+        return "skipped"
+    reminder = await reminders.find_one(query)
+
+    async def finish(status: str, **fields: Any) -> str:
+        changes = {"voice_status": status, "updated_at": datetime.now(timezone.utc), **fields}
+        await reminders.update_one(query, {"$set": changes})
+        return status
+
+    if reason := await contact_block_reason(database, conversation_id, reminder["sent_at"]):
+        return await finish("cancelled", **{"metadata.voice_reason": reason})
+    awb = reminder.get("awb")
+    try:
+        await place_call(conversation_id, awb)
+    except Exception as exc:
+        logger.warning("voice call failed for %s: %s", conversation_id, type(exc).__name__)
+        return await finish("failed", **{"metadata.voice_reason": type(exc).__name__})
+    status = await finish("called")
+    if awb:
+        await record_stage(
+            database, awb, TimelineStage.CONTACTED,
+            conversation_id=conversation_id, metadata={"channel": "voice"},
+        )
+    return status
+
+
+@celery_app.task(name=VOICE_TASK, autoretry_for=(PyMongoError,), retry_backoff=True, max_retries=3)
+def voice_fallback_task(conversation_id: str) -> str:
+    return run_with_database(lambda database: run_voice_fallback(database, conversation_id))

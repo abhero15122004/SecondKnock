@@ -1,14 +1,18 @@
-"""Typed state schema placeholder for the LangGraph NDR rescue workflow.
+"""Typed state shared between LangGraph nodes in the NDR rescue workflow."""
 
-Status: FOUNDATION ONLY.
-Extend on Day 2/3 once exact conversation turns, tool outputs, PII redaction
-boundaries, and human-takeover transitions are designed.
-"""
+from typing import Literal, NotRequired, TypedDict
 
-from typing import Any, Dict, List, Literal, Optional, TypedDict
+from app.agent.schemas import (
+    BrandConfig,
+    ExtractedEntities,
+    Intent,
+    Language,
+    Outcome,
+    ProposedAction,
+    ValidationResult,
+)
 
 
-SupportedLanguage = Literal["en", "hi", "hinglish", "ta", "unknown"]
 ResolutionStatus = Literal[
     "pending",
     "in_progress",
@@ -23,17 +27,24 @@ class AgentMessage(TypedDict):
 
     role: Literal["customer", "assistant", "operator", "system"]
     content: str
+    timestamp: NotRequired[str]  # ISO 8601; naive values are IST
 
 
 class AgentState(TypedDict, total=False):
-    """Shared graph state passed between LangGraph nodes."""
+    """Shared graph state; nodes return partial updates."""
 
     conversation_id: str
     awb: str
-    language: SupportedLanguage
-    messages: List[AgentMessage]
+    brand_config: BrandConfig
+    messages: list[AgentMessage]
+    language: Language | None
+    intent: Intent | None
+    entities: ExtractedEntities
+    missing_fields: list[str]
+    proposed_action: ProposedAction | None
+    validation_result: ValidationResult | None
+    outcome: Outcome | None
     status: ResolutionStatus
-    requires_human_takeover: bool
+    human_takeover: bool
     opted_out: bool
-    proposed_action: Optional[Dict[str, Any]]
-    last_error: Optional[str]
+    last_error: str | None

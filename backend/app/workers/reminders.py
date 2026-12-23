@@ -1,0 +1,213 @@
+"""One-reminder policy for customers who do not reply."""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.errors import DuplicateKeyError, PyMongoError
+
+from app.agent.safety import IST
+from app.services.timeline import TimelineStage, record_stage
+from app.workers.celery_app import celery_app, run_with_database
+
+logger = logging.getLogger(__name__)
+
+REMINDER_TASK = "reminders.send"
+VOICE_TASK = "voice_fallback.run"
+REMINDER_DELAY = timedelta(hours=4)
+VOICE_DELAY = timedelta(hours=2)
+CONTACT_START_HOUR, CONTACT_END_HOUR = 9, 21  # IST
+
+REMINDER_TEXTS = {
+    "en": "Reminder: we could not deliver your parcel. Please reply with a suitable date and time.",
+    "hi": "याद दिला दें: आपका पार्सल डिलीवर नहीं हो पाया। कृपया सही तारीख और समय बताएं।",
+    "hinglish": "Reminder: aapka parcel deliver nahi ho paya. Please sahi date aur time bata dein.",
+    "ta": "நினைவூட்டல்: உங்கள் பார்சலை டெலிவரி செய்ய முடியவில்லை. வசதியான தேதி மற்றும் நேரத்தைத் தெரிவிக்கவும்.",
+}
+
+SendFn = Callable[[str, str], Awaitable[None]]  # (conversation_id, text)
+EnqueueFn = Callable[[str, datetime], Awaitable[None]]  # (conversation_id, when)
+
+
+# --- Shared rules ------------------------------------------------------------
+
+
+def reminder_id(conversation_id: str) -> str:
+    """Fixed `_id`, so MongoDB itself refuses a second reminder for a conversation."""
+    return f"{conversation_id}:1"
+
+
+def next_contact_time(when: datetime) -> datetime:
+    """Move a time outside contact hours to the next 09:00 IST. Returns UTC."""
+    local = when.astimezone(IST)
+    if not CONTACT_START_HOUR <= local.hour < CONTACT_END_HOUR:
+        if local.hour >= CONTACT_END_HOUR:
+            local += timedelta(days=1)
+        local = local.replace(hour=CONTACT_START_HOUR, minute=0, second=0, microsecond=0)
+    return local.astimezone(timezone.utc)
+
+
+def block_reason(conversation: dict[str, Any] | None) -> str | None:
+    """Return why this customer must not be contacted automatically, or None."""
+    if conversation is None:
+        return "conversation_not_found"
+    status = conversation.get("status")
+    if conversation.get("opted_out") or status == "opted_out":
+        return "opted_out"
+    if conversation.get("human_takeover") or status == "escalated":
+        return "human_takeover"
+    return status if status in ("resolved", "closed") else None
+
+
+async def contact_block_reason(
+    database: AsyncDatabase, conversation_id: str, since: datetime
+) -> str | None:
+    """Like block_reason, and also blocks if the customer has replied since `since`."""
+    conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
+    if reason := block_reason(conversation):
+        return reason
+    reply = await database["messages"].find_one(
+        {"conversation_id": conversation_id, "role": "customer", "created_at": {"$gte": since}}
+    )
+    return "customer_replied" if reply else None
+
+
+async def enqueue_task(name: str, conversation_id: str, when: datetime) -> None:
+    """Publish a delayed task without blocking the event loop."""
+    await asyncio.to_thread(celery_app.send_task, name, args=[conversation_id], eta=when)
+
+
+async def _enqueue_reminder(conversation_id: str, when: datetime) -> None:
+    await enqueue_task(REMINDER_TASK, conversation_id, when)
+
+
+async def _enqueue_voice(conversation_id: str, when: datetime) -> None:
+    await enqueue_task(VOICE_TASK, conversation_id, when)
+
+
+async def mock_send(conversation_id: str, text: str) -> None:
+    """Placeholder until a messaging channel is connected. Sends nothing."""
+    logger.info("mock reminder for conversation %s", conversation_id)
+
+
+# --- Reminder lifecycle ------------------------------------------------------
+
+
+async def schedule_reminder(
+    database: AsyncDatabase,
+    conversation_id: str,
+    awb: str | None = None,
+    *,
+    delay: timedelta = REMINDER_DELAY,
+    enqueue: EnqueueFn = _enqueue_reminder,
+) -> bool:
+    """Schedule the only reminder. Returns False if blocked or if one was ever scheduled."""
+    conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
+    if block_reason(conversation):
+        return False
+    now = datetime.now(timezone.utc)
+    due_at = next_contact_time(now + delay)
+    reminders, key = database["reminders"], reminder_id(conversation_id)
+    try:
+        await reminders.insert_one(
+            {
+                "_id": key,
+                "conversation_id": conversation_id,
+                "awb": awb or conversation.get("awb"),
+                "status": "scheduled",
+                "attempt_number": 1,
+                "due_at": due_at,
+                "metadata": {},
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+    except DuplicateKeyError:
+        return False
+    try:
+        await enqueue(conversation_id, due_at)
+    except Exception:
+        # Nothing was queued, so free the slot for another try.
+        await reminders.delete_one({"_id": key, "status": "scheduled"})
+        raise
+    return True
+
+
+async def cancel_reminder(database: AsyncDatabase, conversation_id: str, reason: str) -> bool:
+    """Cancel a reminder that has not started sending."""
+    result = await database["reminders"].update_one(
+        {"_id": reminder_id(conversation_id), "status": "scheduled"},
+        {
+            "$set": {
+                "status": "cancelled",
+                "metadata.reason": reason,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        },
+    )
+    return bool(result.matched_count)
+
+
+async def auto_cancel_reminder(database: AsyncDatabase, conversation_id: str) -> bool:
+    """Cancel after STOP, resolution or takeover. Call whenever the conversation is updated.
+
+    send_reminder checks the same rules, so a missed call never leads to a message.
+    """
+    conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
+    reason = block_reason(conversation)
+    return await cancel_reminder(database, conversation_id, reason) if reason else False
+
+
+async def send_reminder(
+    database: AsyncDatabase,
+    conversation_id: str,
+    *,
+    send: SendFn = mock_send,
+    enqueue_voice: EnqueueFn = _enqueue_voice,
+) -> str:
+    """Send the reminder once and queue the voice fallback. Returns the final status."""
+    reminders, query = database["reminders"], {"_id": reminder_id(conversation_id)}
+    started = datetime.now(timezone.utc)
+    # Claim before checking: only one worker proceeds, and a failed send is never repeated.
+    claimed = await reminders.update_one(
+        {**query, "status": "scheduled"}, {"$set": {"status": "sending", "updated_at": started}}
+    )
+    if not claimed.matched_count:
+        return "skipped"
+    reminder = await reminders.find_one(query)
+
+    async def finish(status: str, **fields: Any) -> str:
+        changes = {"status": status, "updated_at": datetime.now(timezone.utc), **fields}
+        await reminders.update_one(query, {"$set": changes})
+        return status
+
+    if reason := await contact_block_reason(database, conversation_id, reminder["created_at"]):
+        return await finish("cancelled", **{"metadata.reason": reason})
+    conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
+    text = REMINDER_TEXTS.get(conversation.get("language"), REMINDER_TEXTS["en"])
+    try:
+        await send(conversation_id, text)
+    except Exception as exc:
+        logger.warning("reminder failed for %s: %s", conversation_id, type(exc).__name__)
+        return await finish("failed", **{"metadata.reason": type(exc).__name__})
+
+    # `started` is before the send, so an instant reply still counts as a reply.
+    status = await finish("sent", sent_at=started)
+    await enqueue_voice(conversation_id, next_contact_time(datetime.now(timezone.utc) + VOICE_DELAY))
+    if reminder.get("awb"):
+        await record_stage(
+            database,
+            reminder["awb"],
+            TimelineStage.CONTACTED,
+            conversation_id=conversation_id,
+            metadata={"channel": "reminder", "attempt_number": 1},
+        )
+    return status
+
+
+@celery_app.task(name=REMINDER_TASK, autoretry_for=(PyMongoError,), retry_backoff=True, max_retries=3)
+def send_reminder_task(conversation_id: str) -> str:
+    return run_with_database(lambda database: send_reminder(database, conversation_id))

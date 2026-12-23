@@ -58,7 +58,7 @@ class Settings(BaseSettings):
     tms_auth_scheme: str = "Bearer"
     tms_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     tms_max_retries: int = Field(default=3, ge=0, le=10)
-    tms_rate_limit_per_minute: int = Field(default=30, ge=1)
+    tms_rate_limit_per_minute: int = Field(default=28, ge=1)
 
     # AI / LLM provider (not invoked in Day 1 setup)
     openai_api_key: str = ""

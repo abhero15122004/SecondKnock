@@ -1,0 +1,276 @@
+"""Tests for the timeline, one-reminder policy and voice fallback (no Redis, Celery or MongoDB)."""
+
+import asyncio
+import copy
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+from pymongo.errors import DuplicateKeyError
+
+from app.agent.safety import IST, guard_outbound_reply
+from app.core.config import get_settings
+from app.database.models.conversation import ReminderDocument
+from app.services.timeline import get_timeline, record_stage
+from app.workers import reminders, voice_fallback
+from app.workers.celery_app import celery_app
+from app.workers.reminders import (
+    REMINDER_TEXTS,
+    auto_cancel_reminder,
+    next_contact_time,
+    schedule_reminder,
+    send_reminder,
+)
+from app.workers.voice_fallback import run_voice_fallback
+
+
+class FakeCollection:
+    def __init__(self) -> None:
+        self.docs: list[dict] = []
+
+    @staticmethod
+    def _matches(doc, query):
+        return all(
+            doc.get(k) >= v["$gte"] if isinstance(v, dict) else doc.get(k) == v for k, v in query.items()
+        )
+
+    def _find(self, query):
+        return [d for d in self.docs if self._matches(d, query)]
+
+    async def find_one(self, query):
+        await asyncio.sleep(0)
+        return copy.deepcopy(next(iter(self._find(query)), None))
+
+    async def insert_one(self, doc):
+        await asyncio.sleep(0)
+        if "_id" in doc and self._find({"_id": doc["_id"]}):
+            raise DuplicateKeyError("duplicate")
+        self.docs.append(copy.deepcopy(doc))
+
+    async def update_one(self, query, update):
+        await asyncio.sleep(0)
+        found = self._find(query)[:1]
+        for doc in found:
+            for path, value in update["$set"].items():
+                *parents, leaf = path.split(".")
+                target = doc
+                for parent in parents:
+                    target = target[parent]
+                target[leaf] = value
+        return SimpleNamespace(matched_count=len(found))
+
+    async def delete_one(self, query):
+        for doc in self._find(query)[:1]:
+            self.docs.remove(doc)
+
+    def find(self, query):
+        docs = self._find(query)
+
+        async def to_list(length):
+            return docs[:length]
+
+        cursor = SimpleNamespace(to_list=to_list)
+        cursor.sort = lambda keys: cursor
+        return cursor
+
+
+class Harness:
+    def __init__(self, **conversation) -> None:
+        self.db = defaultdict(FakeCollection)
+        self.conversation = {"conversation_id": "C1", "awb": "A1", "status": "open", "language": "en",
+                             "opted_out": False, "human_takeover": False, **conversation}
+        self.db["conversations"].docs.append(self.conversation)
+        self.queued, self.voice_queued, self.sent, self.calls = [], [], [], []
+
+    async def enqueue(self, conversation_id, when):
+        self.queued.append(when)
+
+    async def enqueue_voice(self, conversation_id, when):
+        self.voice_queued.append(when)
+
+    async def send(self, conversation_id, text):
+        self.sent.append(text)
+
+    async def place_call(self, conversation_id, awb):
+        self.calls.append(awb)
+
+    def reply(self):
+        self.db["messages"].docs.append(
+            {"conversation_id": "C1", "role": "customer", "created_at": datetime.now(timezone.utc)}
+        )
+
+    async def schedule(self):
+        return await schedule_reminder(self.db, "C1", enqueue=self.enqueue)
+
+    async def remind(self):
+        return await send_reminder(self.db, "C1", send=self.send, enqueue_voice=self.enqueue_voice)
+
+    async def voice(self):
+        return await run_voice_fallback(self.db, "C1", place_call=self.place_call)
+
+    @property
+    def reminder(self):
+        return self.db["reminders"].docs[0]
+
+
+BLOCKS = [
+    ({"opted_out": True}, "opted_out"),
+    ({"status": "resolved"}, "resolved"),
+    ({"human_takeover": True}, "human_takeover"),
+]
+
+
+@pytest.mark.asyncio
+async def test_only_one_reminder_even_in_parallel() -> None:
+    h = Harness()
+    assert sorted(await asyncio.gather(h.schedule(), h.schedule(), h.schedule())) == [False, False, True]
+    assert len(h.queued) == 1 and h.reminder["attempt_number"] == 1
+    assert sorted(await asyncio.gather(h.remind(), h.remind())) == ["sent", "skipped"]
+    assert not await h.schedule()
+    assert h.sent == [REMINDER_TEXTS["en"]]
+    ReminderDocument.model_validate({k: v for k, v in h.reminder.items() if k != "_id"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "reason"), BLOCKS)
+async def test_blocked_conversation_is_not_scheduled_or_sent(change, reason) -> None:
+    assert not await Harness(**change).schedule()
+
+    cancelled = Harness()
+    await cancelled.schedule()
+    assert not await auto_cancel_reminder(cancelled.db, "C1")
+    cancelled.conversation.update(change)
+    assert await auto_cancel_reminder(cancelled.db, "C1")
+    assert (cancelled.reminder["status"], cancelled.reminder["metadata"]) == ("cancelled", {"reason": reason})
+    assert await cancelled.remind() == "skipped"
+
+    unnoticed = Harness()  # auto_cancel_reminder was never called
+    await unnoticed.schedule()
+    unnoticed.conversation.update(change)
+    assert await unnoticed.remind() == "cancelled"
+    assert cancelled.sent == unnoticed.sent == unnoticed.voice_queued == []
+
+
+@pytest.mark.asyncio
+async def test_reply_before_reminder_cancels_it() -> None:
+    h = Harness()
+    await h.schedule()
+    h.reply()
+    assert await h.remind() == "cancelled" and h.sent == []
+
+
+@pytest.mark.asyncio
+async def test_voice_call_after_unanswered_reminder_happens_once() -> None:
+    h = Harness()
+    await h.schedule()
+    assert await h.voice() == "skipped"  # reminder not sent yet
+    await h.remind()
+    assert len(h.voice_queued) == 1
+    assert sorted(await asyncio.gather(h.voice(), h.voice())) == ["called", "skipped"]
+    assert h.calls == ["A1"]
+    stages = await get_timeline(h.db, "A1")
+    assert [s["metadata"]["channel"] for s in stages] == ["reminder", "voice"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("change", "reason"), BLOCKS)
+async def test_voice_respects_blocks(change, reason) -> None:
+    h = Harness()
+    await h.schedule()
+    await h.remind()
+    h.conversation.update(change)
+    assert await h.voice() == "cancelled" and h.calls == []
+    assert h.reminder["metadata"]["voice_reason"] == reason
+
+
+@pytest.mark.asyncio
+async def test_no_voice_call_after_reply_or_failed_reminder() -> None:
+    replied = Harness()
+    await replied.schedule()
+    await replied.remind()
+    replied.reply()
+    assert await replied.voice() == "cancelled"
+
+    failed = Harness()
+    await failed.schedule()
+
+    async def broken(*_):
+        raise TimeoutError
+
+    assert await send_reminder(failed.db, "C1", send=broken, enqueue_voice=failed.enqueue_voice) == "failed"
+    assert await failed.remind() == "skipped"  # may have been delivered, so never repeated
+    assert await failed.voice() == "skipped" and failed.voice_queued == []
+
+
+@pytest.mark.asyncio
+async def test_broker_failure_frees_the_reminder() -> None:
+    h = Harness()
+
+    async def broken(*_):
+        raise ConnectionError
+
+    with pytest.raises(ConnectionError):
+        await schedule_reminder(h.db, "C1", enqueue=broken)
+    assert await h.schedule()
+
+
+@pytest.mark.parametrize(
+    ("hour", "expected_day", "expected_hour"), [(14, 22, 14), (22, 23, 9), (2, 22, 9), (21, 23, 9), (9, 22, 9)]
+)
+def test_contact_hours(hour: int, expected_day: int, expected_hour: int) -> None:
+    result = next_contact_time(datetime(2026, 12, 22, hour, 0, tzinfo=IST)).astimezone(IST)
+    assert (result.day, result.hour) == (expected_day, expected_hour)
+
+
+def test_reminder_texts_are_safe() -> None:
+    assert set(REMINDER_TEXTS) == {"en", "hi", "hinglish", "ta"}
+    assert all(guard_outbound_reply(text)[0] for text in REMINDER_TEXTS.values())
+
+
+@pytest.mark.asyncio
+async def test_timeline_is_ordered_and_pii_safe() -> None:
+    db = defaultdict(FakeCollection)
+    await record_stage(db, "A1", "ndr_received")
+    await record_stage(db, "A1", "extracted", conversation_id="C1", metadata={
+        "intent": "reschedule", "date": "2026-12-23", "phone": "9876543210", "address_line1": "12 MG Road",
+        "customer_name": "Ravi", "info": "call 9876543210", "items": [{"text": "hi", "mail": "a@b.com"}],
+    })
+    entries = await get_timeline(db, "A1")
+    assert [e["stage"] for e in entries] == ["ndr_received", "extracted"]
+    stored = str(entries)
+    assert not any(pii in stored for pii in ("9876543210", "MG Road", "Ravi", "a@b.com", "'hi'"))
+    assert entries[1]["metadata"]["intent"] == "reschedule" and entries[1]["metadata"]["date"] == "2026-12-23"
+    with pytest.raises(ValueError):
+        await record_stage(db, "A1", "unknown_stage")
+
+
+def test_celery_configuration() -> None:
+    settings = get_settings()
+    assert celery_app.conf.broker_url == settings.celery_broker_url
+    assert celery_app.conf.result_backend == settings.celery_result_backend
+    assert {reminders.REMINDER_TASK, reminders.VOICE_TASK} <= set(celery_app.tasks)
+    assert voice_fallback.voice_fallback_task.name == reminders.VOICE_TASK
+    longest = max(reminders.REMINDER_DELAY, reminders.VOICE_DELAY) + timedelta(hours=12)
+    assert celery_app.conf.broker_transport_options["visibility_timeout"] > longest.total_seconds()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_uses_task_name_and_eta(monkeypatch: pytest.MonkeyPatch) -> None:
+    published = []
+    monkeypatch.setattr(celery_app, "send_task", lambda name, **options: published.append((name, options)))
+    h = Harness()
+    assert await schedule_reminder(h.db, "C1")
+    assert await send_reminder(h.db, "C1") == "sent"
+    assert [name for name, _ in published] == ["reminders.send", "voice_fallback.run"]
+    assert all(options["args"] == ["C1"] and options["eta"].tzinfo for _, options in published)
+
+
+def test_tasks_run_with_their_own_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    h = Harness()
+    asyncio.run(h.schedule())
+    for module in (reminders, voice_fallback):
+        monkeypatch.setattr(module, "run_with_database", lambda operation: asyncio.run(operation(h.db)))
+    monkeypatch.setattr(celery_app, "send_task", lambda *args, **options: None)
+    assert reminders.send_reminder_task.apply(args=["C1"]).get() == "sent"
+    assert voice_fallback.voice_fallback_task.apply(args=["C1"]).get() == "called"
