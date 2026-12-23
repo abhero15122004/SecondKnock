@@ -8,6 +8,10 @@ export const apiClient = axios.create({
   timeout: 10000,
   headers: {
     Accept: "application/json",
+    // This value is readable in the browser, so it is not a user login.
+    ...(import.meta.env.VITE_APP_API_KEY
+      ? { "X-API-Key": import.meta.env.VITE_APP_API_KEY }
+      : {}),
   },
 });
 
@@ -37,4 +41,286 @@ export async function fetchHealth(): Promise<HealthResponse> {
     validateStatus: (status) => status === 200 || status === 503,
   });
   return response.data;
+}
+
+// --- Types -------------------------------------------------------------------
+
+export type Language = "en" | "hi" | "hinglish" | "ta";
+export type TurnStatus = "processing" | "idle" | "human_takeover" | "opted_out";
+export type OperationStatus = "IN_PROGRESS" | "SUCCEEDED" | "FAILED" | "UNKNOWN";
+export type ActionType =
+  | "reattempt"
+  | "address_update"
+  | "prepaid"
+  | "rto"
+  | "opt_out"
+  | "no_reply"
+  | "close_politely"
+  | "redirect"
+  | "no_promise";
+
+export interface MessageAccepted {
+  message_id: string;
+  status: TurnStatus;
+}
+
+export interface ChatMessage {
+  message_id: string;
+  role: "customer" | "agent" | "human_operator";
+  content: string;
+  language: string | null;
+  timestamp: string;
+}
+
+export interface Extracted {
+  intent: string | null;
+  entities: Record<string, string | number | null> | null;
+  outcome: { action: ActionType; success: boolean; detail: string | null } | null;
+}
+
+export interface ChatHistory {
+  awb: string;
+  conversation_id: string | null;
+  turn_status: TurnStatus;
+  turn_error: string | null;
+  messages: ChatMessage[];
+  extracted: Extracted;
+}
+
+export interface Shipment {
+  id?: string;
+  awb: string;
+  brand_id?: string | null;
+  brand_name?: string | null;
+  status?: string | null;
+  reason_code?: string | null;
+  payment_mode?: string | null;
+  cod_amount?: number | null;
+  attempt_no?: number | null;
+  city?: string | null;
+  pincode?: string | null;
+  preferred_language?: string | null;
+  opted_out?: boolean;
+  created_at?: string;
+  metadata?: { reason_code?: string; provisional?: boolean } | null;
+}
+
+export interface ShipmentListItem extends Shipment {
+  conversation: {
+    conversation_id: string;
+    status: string | null;
+    language: string | null;
+    updated_at: string | null;
+    turn_status: TurnStatus;
+  } | null;
+}
+
+export interface ShipmentPage {
+  items: ShipmentListItem[];
+  total: number;
+  limit: number;
+  skip: number;
+  database_connected: boolean;
+}
+
+export interface ShipmentFilters {
+  awb?: string;
+  brand_id?: string;
+  ndr_reason?: string;
+  language?: string;
+  status?: string;
+  date_from?: string;
+  date_to?: string;
+  limit?: number;
+  skip?: number;
+}
+
+export interface TimelineEntry {
+  id?: string;
+  stage: string;
+  metadata: Record<string, unknown> | null;
+  created_at: string;
+}
+
+export interface TmsOperation {
+  idempotency_key: string | null;
+  operation_type: string;
+  status: OperationStatus;
+  reconciled: boolean | null;
+  attempt_count: number | null;
+  last_error: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ShipmentDetail extends Omit<ChatHistory, "awb"> {
+  data: Shipment;
+  timeline: TimelineEntry[];
+  tms_operations: TmsOperation[];
+}
+
+export interface SyncResult {
+  fetched: number;
+  created: number;
+  updated: number;
+  invalid: number;
+  out_of_scope: number;
+  next_page: number | null;
+}
+
+export interface CountItem {
+  name: string;
+  value: number;
+}
+
+export interface Metrics {
+  total_ndrs: number;
+  contacted_count: number;
+  resolved_count: number;
+  rescued_count: number;
+  rescued_pct: number;
+  avg_resolution_minutes: number | null;
+  escalations: number;
+  estimated_cost_inr: number;
+  ndr_reasons: CountItem[];
+  outcomes: CountItem[];
+  languages: CountItem[];
+}
+
+export interface BrandConfig {
+  brand_id: string;
+  name: string;
+  tone: string;
+  allowed_actions: ActionType[];
+  languages: Language[];
+}
+
+export type BrandConfigUpdate = Partial<
+  Pick<BrandConfig, "tone" | "allowed_actions" | "languages">
+>;
+
+// --- Helpers -----------------------------------------------------------------
+
+/** AWB format accepted by the chat endpoints. */
+export const AWB_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Turn any request failure into a sentence that can be shown to the user. */
+export function getErrorMessage(error: unknown): string {
+  if (!axios.isAxiosError(error)) return "Something went wrong. Please try again.";
+  if (!error.response) {
+    return error.code === "ECONNABORTED"
+      ? "The backend took too long to respond. Please try again."
+      : `Cannot reach the backend at ${API_BASE_URL}.`;
+  }
+  if (error.response.status === 401) {
+    return "The backend refused the API key. Check that VITE_APP_API_KEY matches APP_API_KEY.";
+  }
+  const message = (error.response.data as { message?: unknown } | undefined)?.message;
+  return typeof message === "string"
+    ? message
+    : `The backend returned an error (${error.response.status}).`;
+}
+
+export function isNotFound(error: unknown): boolean {
+  return axios.isAxiosError(error) && error.response?.status === 404;
+}
+
+/** True when the backend has no such route at all, as opposed to a missing record. */
+export function isMissingEndpoint(error: unknown): boolean {
+  if (!axios.isAxiosError(error) || !error.response) return false;
+  const hasMessage = Boolean((error.response.data as { message?: unknown } | undefined)?.message);
+  return error.response.status === 405 || (error.response.status === 404 && !hasMessage);
+}
+
+function withoutEmpty(filters: ShipmentFilters): ShipmentFilters {
+  return Object.fromEntries(
+    Object.entries(filters).filter(([, value]) => value !== undefined && value !== ""),
+  );
+}
+
+const pathPart = encodeURIComponent;
+
+// --- Chat --------------------------------------------------------------------
+
+/** Queue a customer message. The reply arrives later through fetchChatHistory. */
+export async function sendChatMessage(
+  awb: string,
+  content: string,
+  language?: Language,
+): Promise<MessageAccepted> {
+  const { data } = await apiClient.post<MessageAccepted>(
+    `/api/chat/${pathPart(awb)}/message`,
+    { content, language, timestamp: new Date().toISOString() },
+  );
+  return data;
+}
+
+export async function fetchChatHistory(awb: string): Promise<ChatHistory> {
+  const { data } = await apiClient.get<ChatHistory>(`/api/chat/${pathPart(awb)}/history`);
+  return data;
+}
+
+// --- Operations --------------------------------------------------------------
+
+/** Import NDR events. If next_page is set, call again with it. */
+export async function syncNdrEvents(page = 1, brandId?: string): Promise<SyncResult> {
+  const { data } = await apiClient.post<SyncResult>("/api/ops/sync-ndr", null, {
+    params: { page, brand_id: brandId || undefined },
+    timeout: 180000, // the backend waits when the TMS limits its rate
+  });
+  return data;
+}
+
+export async function fetchShipments(filters: ShipmentFilters = {}): Promise<ShipmentPage> {
+  const { data } = await apiClient.get<ShipmentPage>("/api/shipments", {
+    params: withoutEmpty(filters),
+  });
+  return data;
+}
+
+export async function fetchShipmentDetail(awb: string): Promise<ShipmentDetail> {
+  const { data } = await apiClient.get<ShipmentDetail>(`/api/shipments/${pathPart(awb)}`);
+  return data;
+}
+
+export async function toggleTakeover(
+  awb: string,
+  active: boolean,
+): Promise<{ awb: string; human_takeover: boolean; turn_status: TurnStatus }> {
+  const { data } = await apiClient.post(`/api/shipments/${pathPart(awb)}/takeover`, { active });
+  return data;
+}
+
+/** Send a reply written by a person. */
+export async function sendOperatorReply(
+  awb: string,
+  content: string,
+): Promise<{ message_id: string }> {
+  const { data } = await apiClient.post(`/api/shipments/${pathPart(awb)}/reply`, { content });
+  return data;
+}
+
+export async function fetchMetrics(brandId?: string): Promise<Metrics> {
+  const { data } = await apiClient.get<Metrics>("/api/metrics", {
+    params: { brand_id: brandId || undefined },
+  });
+  return data;
+}
+
+// --- Brands ------------------------------------------------------------------
+
+export async function fetchBrandConfig(brandId: string): Promise<BrandConfig> {
+  const { data } = await apiClient.get<BrandConfig>(`/api/brands/${pathPart(brandId)}/config`);
+  return data;
+}
+
+export async function updateBrandConfig(
+  brandId: string,
+  payload: BrandConfigUpdate,
+): Promise<BrandConfig> {
+  const { data } = await apiClient.put<BrandConfig>(
+    `/api/brands/${pathPart(brandId)}/config`,
+    payload,
+  );
+  return data;
 }

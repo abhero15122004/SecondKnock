@@ -10,16 +10,13 @@ import pytest
 
 from app.agent.nodes import Extraction
 from app.agent.prompts import UNCONFIRMED_REPLIES
-from app.agent.safety import IST, guard_outbound_reply
-from app.agent.schemas import ActionType, BrandConfig, Language
+from app.agent.safety import guard_outbound_reply
+from app.agent.schemas import ActionType, Language
 from app.integrations.tms.client import TMSClient, TMSServerError, TMSTimeoutError, TMSValidationError
-from app.services.agent_runner import run_agent_turn
-from app.workers.reminders import schedule_reminder, send_reminder
+from app.services.chat import accept_customer_message, run_agent_turn
+from app.workers.reminders import send_reminder
 from tests.test_reliability import FakeCollection
 
-BRAND = BrandConfig(
-    brand_id="B1", name="Acme", tone="warm", allowed_actions=list(ActionType), languages=list(Language)
-)
 NOW = "2026-12-22T14:00:00+05:30"
 RESCHEDULE = {"intent": "reschedule", "day_offset": 1, "slot": "evening"}
 ADDRESS = {"intent": "address_correction", "address_line1": "[ADDRESS_1]", "city": "Pune", "pincode": "411001"}
@@ -30,10 +27,19 @@ class Collection(FakeCollection):
 
     async def update_one(self, query, update, upsert=False):
         await asyncio.sleep(0)
+        for path, entry in update.get("$push", {}).items():
+            for doc in self._find(query):
+                parent, field = path.split(".")
+                doc[parent][field].append(entry)
         if upsert and not self._find(query):
             self.docs.append({**query, **update.get("$set", {}), **update.get("$setOnInsert", {})})
             return SimpleNamespace(matched_count=0)
         return await super().update_one(query, update)
+
+
+    async def delete_one(self, query):
+        for doc in self._find(query)[:1]:
+            self.docs.remove(doc)
 
 
 class Chat:
@@ -45,6 +51,12 @@ class Chat:
         for write in ("schedule_reattempt", "update_address", "switch_to_prepaid", "mark_rto", "opt_out"):
             getattr(self.tms, write).return_value = {"ok": True}
         self.prompts: list[str] = []
+        self.enqueue = AsyncMock()
+        self.db["conversations"].docs.append({
+            "conversation_id": "C1", "awb": "A1", "status": "open", "opted_out": False,
+            "human_takeover": False, "created_at": datetime.now(timezone.utc),
+        })
+        self.db["shipments"].docs.append({"awb": "A1", "status": "pending"})
 
     async def say(self, text, intent="other", at=NOW, language="en", **entities):
         async def llm(messages, schema=None):
@@ -54,10 +66,8 @@ class Chat:
             self.prompts.append(messages[0][1])
             return "Okay."
 
-        return await run_agent_turn(
-            self.db, self.tms, conversation_id="C1", awb="A1", brand_config=BRAND,
-            text=text, timestamp=at, llm=llm,
-        )
+        await accept_customer_message(self.db, "A1", text, timestamp=datetime.fromisoformat(at))
+        return await run_agent_turn(self.db, self.tms, "A1", llm=llm, enqueue_reminder=self.enqueue)
 
     @property
     def conversation(self):
@@ -182,20 +192,19 @@ async def test_turns_are_saved_once_each(chat) -> None:
     assert not chat.conversation["opted_out"] and not chat.conversation["human_takeover"]
     await chat.say("evening", slot="evening")
     saved = chat.db["messages"].docs
-    assert [(m["sequence"], m["role"]) for m in saved] == [
-        (0, "customer"), (1, "assistant"), (2, "customer"), (3, "assistant"),
-    ]
-    assert saved[0]["created_at"] == datetime.fromisoformat(NOW)
+    assert [m["role"] for m in saved] == ["customer", "assistant", "customer", "assistant"]
+    assert [m["language"] for m in saved] == ["hinglish", "hinglish", "en", "en"]
+    assert datetime.fromisoformat(saved[0]["sent_at"]) == datetime.fromisoformat(NOW)
     assert len(chat.db["conversations"].docs) == len(chat.db["agent_states"].docs) == 1
 
 
 @pytest.mark.asyncio
 async def test_stop_is_saved_cancels_reminder_and_reaches_tms(chat) -> None:
     await chat.say("hello")
-    assert await schedule_reminder(chat.db, "C1", enqueue=AsyncMock())
+    assert chat.db["reminders"].docs[0]["status"] == "scheduled"
     result = await chat.say("STOP")
     assert chat.conversation["opted_out"] and chat.conversation["status"] == "opted_out"
-    assert chat.db["reminders"].docs[0]["metadata"] == {"reason": "opted_out"}
+    assert chat.db["reminders"].docs[0]["metadata"] == {"reason": "customer_replied"}
     assert result["messages"][-1]["role"] == "customer"
     chat.tms.opt_out.assert_awaited_once()
     await chat.say("hello?")
@@ -213,13 +222,23 @@ async def test_stop_survives_tms_failure_and_is_retried(chat) -> None:
 
 
 @pytest.mark.asyncio
-async def test_customer_reply_prevents_reminder(chat) -> None:
+async def test_customer_reply_replaces_the_reminder(chat) -> None:
     await chat.say("hello")
-    await schedule_reminder(chat.db, "C1", enqueue=AsyncMock())
-    await chat.say("I will tell you later", at=(datetime.now(IST) + timedelta(seconds=1)).isoformat())
+    # As if the first reminder had been scheduled an hour earlier.
+    first_due = chat.db["reminders"].docs[0]["due_at"] - timedelta(hours=1)
+    chat.db["reminders"].docs[0]["due_at"] = first_due
+    await chat.say("I will tell you later")
+
+    reminder = chat.db["reminders"].docs[0]
+    assert len(chat.db["reminders"].docs) == 1
+    assert reminder["status"] == "scheduled" and reminder["due_at"] > first_due
     send = AsyncMock()
-    assert await send_reminder(chat.db, "C1", send=send, enqueue_voice=AsyncMock()) == "cancelled"
+    options = {"send": send, "enqueue_voice": AsyncMock()}
+    assert await send_reminder(chat.db, "C1", due_at=first_due, **options) == "skipped"
     send.assert_not_awaited()
+    assert await send_reminder(chat.db, "C1", due_at=reminder["due_at"], **options) == "sent"
+    await chat.say("ok")  # already sent, so no second one
+    assert reminder["status"] == "sent"
 
 
 @pytest.mark.asyncio

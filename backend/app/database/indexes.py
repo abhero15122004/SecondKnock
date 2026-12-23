@@ -67,6 +67,10 @@ async def ensure_indexes(database: AsyncDatabase) -> int:
     await database["tms_operations"].create_index([("tenant_id", ASCENDING), ("created_at", DESCENDING)])
     created += 3
 
+    # shipment_timeline
+    await database["shipment_timeline"].create_index([("awb", ASCENDING), ("created_at", ASCENDING)])
+    created += 1
+
     # reminders
     await database["reminders"].create_index([("conversation_id", ASCENDING)])
     await database["reminders"].create_index([("status", ASCENDING), ("created_at", ASCENDING)])

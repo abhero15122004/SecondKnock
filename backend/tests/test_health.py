@@ -1,5 +1,6 @@
 """Tests for FastAPI startup, health, MongoDB lifecycle, shipments, and conversations."""
 
+from collections import defaultdict
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -29,8 +30,8 @@ class _FakeCursor:
         self._limit = n
         return self
 
-    async def to_list(self, length: int):
-        return self._docs[self._skip : self._skip + min(self._limit, length)]
+    async def to_list(self, length: int | None):
+        return self._docs[self._skip : self._skip + min(self._limit, length or self._limit)]
 
 
 def test_app_creation_and_routes_registered() -> None:
@@ -133,7 +134,10 @@ async def test_shipments_list_pagination_and_lookup() -> None:
         side_effect=lambda q: next((d for d in docs if d["awb"] == q.get("awb")), None)
     )
 
-    fake_db = {Collections.SHIPMENTS: mock_collection}
+    empty = MagicMock()
+    empty.find = MagicMock(side_effect=lambda *args: _FakeCursor([]))
+    empty.find_one = AsyncMock(return_value=None)
+    fake_db = defaultdict(lambda: empty, {Collections.SHIPMENTS: mock_collection})
 
     with patch.object(mongo_manager, "_database", fake_db):
         transport = httpx.ASGITransport(app=app)

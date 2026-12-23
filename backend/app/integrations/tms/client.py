@@ -418,7 +418,7 @@ class TMSClient:
         page: Optional[int] = 1
         while page is not None:
             body = await self.fetch_ndr_events(page=page, per_page=per_page, api_key=api_key)
-            items, next_page = self._read_page(body)
+            items, next_page = self.read_page(body)
             if next_page is not None and next_page <= page:
                 raise TMSValidationError("TMS pagination did not advance.", status_code=200)
             events.extend(items)
@@ -426,7 +426,7 @@ class TMSClient:
         return events
 
     @staticmethod
-    def _read_page(body: Any) -> tuple[List[Dict[str, Any]], Optional[int]]:
+    def read_page(body: Any) -> tuple[List[Dict[str, Any]], Optional[int]]:
         """Return (events, next_page), raising on an unknown shape instead of dropping events.
 
         The docs verify `next_page` but not the name of the list field, so it is

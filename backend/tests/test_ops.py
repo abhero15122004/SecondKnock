@@ -1,0 +1,487 @@
+"""Tests for tenant scoping, NDR sync, shipment views, takeover, metrics and brand settings."""
+
+import copy
+import re
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import httpx
+import pytest
+
+from app.api.routes.chat import get_tms_client
+from app.core.config import Settings, get_settings
+from app.database.mongodb import mongo_manager
+from app.integrations.tms.client import TMSClient, TMSTimeoutError
+from app.main import app
+from app.services.chat import accept_customer_message, turn_status
+from tests.test_agent_runner import RESCHEDULE, Chat
+
+T0 = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
+MISSING = object()
+
+
+def _get(doc, path):
+    for part in path.split("."):
+        if not isinstance(doc, dict) or part not in doc:
+            return MISSING
+        doc = doc[part]
+    return doc
+
+
+class QueryCollection:
+    """In-memory collection with the query operators the API uses. Unknown operators fail."""
+
+    def __init__(self) -> None:
+        self.docs: list[dict] = []
+
+    def _matches(self, doc, query) -> bool:
+        for field, expected in query.items():
+            if field in ("$or", "$and"):
+                if not {"$or": any, "$and": all}[field](self._matches(doc, clause) for clause in expected):
+                    return False
+                continue
+            value = _get(doc, field)
+            value = None if value is MISSING else value
+            if not isinstance(expected, dict):
+                if value != expected:
+                    return False
+                continue
+            for operator, operand in expected.items():
+                if operator == "$options":
+                    continue
+                checks = {
+                    "$in": lambda: value in operand,
+                    "$ne": lambda: value != operand,
+                    "$gte": lambda: value is not None and value >= operand,
+                    "$lt": lambda: value is not None and value < operand,
+                    "$regex": lambda: re.search(operand, value or "", re.I) is not None,
+                }
+                if not checks[operator]():
+                    return False
+        return True
+
+    def _find(self, query):
+        return [doc for doc in self.docs if self._matches(doc, query)]
+
+    @staticmethod
+    def _set(doc, path, value):
+        *parents, leaf = path.split(".")
+        for parent in parents:
+            doc = doc.setdefault(parent, {})
+        doc[leaf] = value
+
+    async def find_one(self, query, sort=None):
+        docs = self._find(query)
+        if sort:
+            docs.sort(key=lambda doc: doc[sort[0][0]], reverse=sort[0][1] < 0)
+        return copy.deepcopy(docs[0]) if docs else None
+
+    async def count_documents(self, query):
+        return len(self._find(query))
+
+    async def insert_one(self, doc):
+        self.docs.append({"_id": f"id{len(self.docs)}", **copy.deepcopy(doc)})
+
+    async def update_one(self, query, update, upsert=False):
+        docs = self._find(query)[:1]
+        upserted = None
+        if not docs and upsert:
+            overlap = {p.split(".")[0] for p in update.get("$set", {})} & {p.split(".")[0] for p in update["$setOnInsert"]}
+            assert not overlap, f"MongoDB rejects conflicting paths: {overlap}"
+            upserted = f"id{len(self.docs)}"
+            docs = [{"_id": upserted, **query}]
+            self.docs += docs
+            for path, value in update["$setOnInsert"].items():
+                self._set(docs[0], path, value)
+        for doc in docs:
+            for path, value in update.get("$set", {}).items():
+                self._set(doc, path, value)
+            for path, value in update.get("$push", {}).items():
+                _get(doc, path).append(value)
+            for path, value in update.get("$inc", {}).items():
+                self._set(doc, path, _get(doc, path) + value)
+        return SimpleNamespace(matched_count=len(docs), upserted_id=upserted)
+
+    def find(self, query, projection=None):
+        docs = copy.deepcopy(self._find(query))
+        cursor = SimpleNamespace(start=0, count=None)
+
+        def sort(keys, direction=None):
+            for field, direction in reversed([(keys, direction)] if isinstance(keys, str) else keys):
+                docs.sort(key=lambda doc: doc.get(field), reverse=direction < 0)
+            return cursor
+
+        def skip(n):
+            cursor.start = n
+            return cursor
+
+        def limit(n):
+            cursor.count = n
+            return cursor
+
+        async def to_list(length=None):
+            return docs[cursor.start:][: cursor.count][:length]
+
+        cursor.sort, cursor.skip, cursor.limit, cursor.to_list = sort, skip, limit, to_list
+        return cursor
+
+
+def shipment(awb, brand="B1", days=0, **extra):
+    return {"_id": awb, "awb": awb, "brand_id": brand, "brand_name": f"Brand {brand}", "status": "pending",
+            "reason_code": "CUSTOMER_UNAVAILABLE", "created_at": T0 + timedelta(days=days), **extra}
+
+
+@pytest.fixture
+def db():
+    return defaultdict(QueryCollection)
+
+
+@pytest.fixture
+def tms():
+    return AsyncMock(spec=TMSClient)
+
+
+@pytest.fixture
+def api(db, tms):
+    settings = Settings(cost_per_agent_reply_inr=0.5, cost_per_voice_call_inr=3)
+    app.dependency_overrides[get_tms_client] = lambda: tms
+    app.dependency_overrides[get_settings] = lambda: settings
+    with patch.object(mongo_manager, "_database", db):
+        yield httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    app.dependency_overrides.clear()
+
+
+B1, B2 = {"X-Brand-Id": "B1"}, {"X-Brand-Id": "B2"}
+
+
+# --- Scoping -----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_other_brands_are_hidden_everywhere(api, db) -> None:
+    db["shipments"].docs += [shipment("A1"), shipment("A2", "B2")]
+    db["conversations"].docs.append(
+        {"_id": "x", "conversation_id": "C2", "awb": "A2", "brand_id": "default", "created_at": T0}
+    )
+    page = (await api.get("/api/shipments", headers=B1)).json()
+    assert [item["awb"] for item in page["items"]] == ["A1"] and page["total"] == 1
+
+    for path in ("/api/shipments/A2", "/api/conversations/C2", "/api/chat/A2/history"):
+        assert (await api.get(path, headers=B1)).status_code == 404, path
+        assert (await api.get(path, params={"brand_id": "B1"})).status_code == 404, path
+        assert (await api.get(path, headers=B2)).status_code == 200, path
+        assert (await api.get(path)).status_code == 200, path
+    assert (await api.post("/api/shipments/A2/takeover", json={"active": True}, headers=B1)).status_code == 404
+    assert (await api.post("/api/chat/A2/message", json={"content": "hi"}, headers=B1)).status_code == 404
+    assert db["messages"].docs == []
+    assert (await api.get("/api/metrics", headers=B1)).json()["total_ndrs"] == 1
+
+
+@pytest.mark.asyncio
+async def test_conflicting_scope_is_forbidden(api, db) -> None:
+    db["shipments"].docs += [shipment("A1"), shipment("A2", "B2")]
+    assert (await api.get("/api/shipments?brand_id=B2", headers=B1)).status_code == 403
+    assert (await api.get("/api/shipments?brand=B2", headers=B1)).status_code == 403
+    assert (await api.get("/api/brands/B2/config", headers=B1)).status_code == 403
+    assert (await api.put("/api/brands/B2/config", headers=B1, json={"tone": "x"})).status_code == 403
+    assert (await api.get("/api/shipments?brand=Brand B1", headers=B1)).json()["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tenant_scope(api, db) -> None:
+    db["shipments"].docs += [shipment("A1", tenant_id="T1"), shipment("A2", tenant_id="T2"), shipment("A3")]
+    page = (await api.get("/api/shipments", headers={"X-Tenant-Id": "T1"})).json()
+    assert [item["awb"] for item in page["items"]] == ["A1"]
+    assert (await api.get("/api/shipments/A3", headers={"X-Tenant-Id": "T1"})).status_code == 404
+
+
+# --- Sync --------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_sync_imports_unseen_reasons_once(api, db, tms) -> None:
+    event = {"ndr_id": "N1", "awb": "A1", "brand_id": "B1", "reason_code": "DRONE_LOST", "customer_name": "Ravi",
+             "phone": "9876543210", "courier_remark": "called 9876543210", "language": "ta", "attempt_no": 1}
+    tms.fetch_ndr_events.side_effect = [
+        {"events": [event], "next_page": 2},
+        {"events": [{"awb": "A2", "reason_code": "X"}, {"reason_code": "no awb"}], "next_page": None},
+        {"events": [event, {"awb": "A2", "reason_code": "X"}], "next_page": None},
+    ]
+    first = (await api.post("/api/ops/sync-ndr")).json()
+    assert first == {"fetched": 3, "created": 2, "updated": 0, "invalid": 1, "out_of_scope": 0, "next_page": None}
+    second = (await api.post("/api/ops/sync-ndr")).json()
+    assert (second["created"], second["updated"]) == (0, 2)
+
+    assert len(db["ndr_events"].docs) == len(db["shipments"].docs) == 2
+    saved = db["shipments"].docs[0]
+    assert (saved["reason_code"], saved["preferred_language"], saved["status"]) == ("DRONE_LOST", "ta", "pending")
+    assert [entry["stage"] for entry in db["shipment_timeline"].docs] == ["ndr_received"] * 2
+    assert not any(pii in str(dict(db)) + str([c.docs for c in db.values()]) for pii in ("9876543210", "Ravi"))
+
+
+@pytest.mark.asyncio
+async def test_sync_stops_at_max_pages_and_respects_scope(api, db, tms) -> None:
+    tms.fetch_ndr_events.side_effect = lambda **q: {
+        "events": [{"ndr_id": f"N{q['page']}", "awb": f"A{q['page']}", "brand_id": "B2"}], "next_page": q["page"] + 1,
+    }
+    result = (await api.post("/api/ops/sync-ndr?max_pages=2&page=3", headers=B1)).json()
+    assert (result["fetched"], result["out_of_scope"], result["next_page"]) == (2, 2, 5)
+    assert db["shipments"].docs == []
+
+
+@pytest.mark.asyncio
+async def test_new_failure_reopens_resolved_shipment_only(api, db, tms) -> None:
+    db["shipments"].docs += [shipment("A1", status="resolved"), shipment("A2", status="escalated")]
+    tms.fetch_ndr_events.return_value = {
+        "events": [{"ndr_id": "N1", "awb": "A1"}, {"ndr_id": "N2", "awb": "A2"}], "next_page": None
+    }
+    await api.post("/api/ops/sync-ndr")
+    assert [s["status"] for s in db["shipments"].docs] == ["pending", "escalated"]
+
+
+@pytest.mark.asyncio
+async def test_sync_reports_tms_failure(api, tms) -> None:
+    tms.fetch_ndr_events.side_effect = TMSTimeoutError("slow")
+    assert (await api.post("/api/ops/sync-ndr")).status_code == 504
+
+
+# --- Shipments ---------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_list_filters_and_pages(api, db) -> None:
+    db["shipments"].docs += [
+        shipment("DL001", days=0, preferred_language="hi"),
+        shipment("DL002", days=1, status="resolved"),
+        shipment("XX003", "B2", days=2, reason_code=None, metadata={"reason_code": "NEW"}),
+    ]
+    db["conversations"].docs.append(
+        {"conversation_id": "C1", "awb": "DL001", "status": "open", "opted_out": True, "created_at": T0}
+    )
+
+    async def awbs(**params):
+        return [item["awb"] for item in (await api.get("/api/shipments", params=params)).json()["items"]]
+
+    assert await awbs() == ["XX003", "DL002", "DL001"]
+    assert await awbs(awb="dl0") == ["DL002", "DL001"]
+    assert await awbs(awb=".*") == []
+    assert await awbs(brand="B2") == await awbs(brand="Brand B2") == await awbs(ndr_reason="NEW") == ["XX003"]
+    assert await awbs(language="hi") == ["DL001"]
+    assert await awbs(status="resolved") == ["DL002"]
+    assert await awbs(date_from="2026-12-21", date_to="2026-12-21") == ["DL002"]
+    assert await awbs(limit=1, skip=1) == ["DL002"]
+    items = (await api.get("/api/shipments")).json()["items"]
+    assert items[0]["conversation"] is None and items[2]["conversation"]["turn_status"] == "opted_out"
+
+
+@pytest.mark.asyncio
+async def test_day_filter_uses_ist(api, db) -> None:
+    late = datetime(2026, 12, 20, 19, 0, tzinfo=timezone.utc)  # 00:30 IST on the 21st
+    db["shipments"].docs.append(shipment("A1", created_at=late))
+    assert (await api.get("/api/shipments?date_from=2026-12-21")).json()["total"] == 1
+    assert (await api.get("/api/shipments?date_to=2026-12-20")).json()["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_shipment_detail(api, db) -> None:
+    chat = Chat()
+    chat.db = db
+    db["conversations"].docs.append({"conversation_id": "C1", "awb": "A1", "status": "open", "created_at": T0})
+    db["shipments"].docs.append(shipment("A1"))
+    chat.tms.schedule_reattempt.side_effect = TMSTimeoutError("lost")
+    chat.tms.get_shipment.return_value = {
+        "reattempt": {"date": "2026-12-23", "slot": "evening"}, "phone": "9876543210"
+    }
+    await chat.say("tomorrow evening", **RESCHEDULE)
+
+    body = (await api.get("/api/shipments/A1")).json()
+    assert body["data"]["awb"] == "A1" and body["data"]["status"] == "resolved"
+    assert [m["role"] for m in body["messages"]] == ["customer", "agent"]
+    assert body["extracted"]["intent"] == "reschedule" and body["extracted"]["outcome"]["success"]
+    assert [entry["stage"] for entry in body["timeline"]] == [
+        "contacted", "extracted", "op_attempted", "verified", "closed",
+    ]
+    operation = body["tms_operations"][0]
+    assert (operation["status"], operation["reconciled"]) == ("SUCCEEDED", True)
+    assert "9876543210" not in str(body)
+    assert (await api.get("/api/shipments/NOPE")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_unknown_operation_is_visible(api, db) -> None:
+    db["shipments"].docs.append(shipment("A1"))
+    db["tms_operations"].docs.append({"awb": "A1", "operation_type": "rto", "status": "UNKNOWN", "created_at": T0})
+    operation = (await api.get("/api/shipments/A1")).json()["tms_operations"][0]
+    assert (operation["operation_type"], operation["status"]) == ("rto", "UNKNOWN")
+
+
+@pytest.mark.asyncio
+async def test_takeover_and_release(api, db) -> None:
+    db["shipments"].docs.append(shipment("A1"))
+    chat = Chat()
+    chat.db = db
+    db["conversations"].docs.append(
+        {"conversation_id": "C1", "awb": "A1", "status": "escalated", "human_takeover": False, "created_at": T0}
+    )
+    db["reminders"].docs.append({"_id": "C1:1", "status": "scheduled", "metadata": {}})
+
+    paused = (await api.post("/api/shipments/A1/takeover", json={"active": True})).json()
+    assert paused == {"awb": "A1", "human_takeover": True, "turn_status": "human_takeover"}
+    assert db["reminders"].docs[0]["status"] == "cancelled"
+    assert db["shipments"].docs[0]["status"] == "escalated"
+
+    released = (await api.post("/api/shipments/A1/takeover", json={"active": False})).json()
+    assert released["human_takeover"] is False and released["turn_status"] == "idle"
+    assert db["conversations"].docs[0]["status"] == "open"
+    assert (await chat.say("hello"))["messages"][-1]["role"] == "assistant"
+
+    assert (await api.post("/api/shipments/NOPE/takeover", json={"active": True})).status_code == 404
+    assert (await api.post("/api/shipments/A1/takeover", json={})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_operator_reply(api, db) -> None:
+    db["shipments"].docs += [shipment("A1"), shipment("A2")]
+    db["conversations"].docs.append({"conversation_id": "C1", "awb": "A1", "status": "open", "created_at": T0})
+    db["reminders"].docs.append({"_id": "C1:1", "status": "scheduled", "metadata": {}})
+
+    response = await api.post("/api/shipments/A1/reply", json={"content": " Asha here "}, headers=B1)
+    assert response.status_code == 201
+    history = (await api.get("/api/chat/A1/history")).json()
+    assert [(m["message_id"], m["role"], m["content"]) for m in history["messages"]] == [
+        (response.json()["message_id"], "human_operator", "Asha here")
+    ]
+    assert history["turn_status"] == "human_takeover"  # replying pauses the agent
+    assert db["reminders"].docs[0]["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_operator_reply_is_refused(api, db) -> None:
+    db["shipments"].docs += [shipment("A1"), shipment("A2")]
+    db["conversations"].docs.append(
+        {"conversation_id": "C1", "awb": "A1", "status": "opted_out", "opted_out": True, "created_at": T0}
+    )
+
+    async def status(awb, content="hi", headers=None):
+        return (await api.post(f"/api/shipments/{awb}/reply", json={"content": content}, headers=headers)).status_code
+
+    assert await status("A1") == 409  # opted out
+    assert await status("A1", headers=B2) == 404  # another brand
+    assert await status("A2") == 404  # no conversation yet
+    assert await status("NOPE") == 404
+    assert await status("A1", content="  ") == 422
+    assert db["messages"].docs == []
+
+
+# --- Metrics -----------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_metrics_from_records(api, db) -> None:
+    db["shipments"].docs += [
+        shipment("A1"), shipment("A2", preferred_language="ta"), shipment("A3", reason_code="WRONG_ADDRESS"),
+        shipment("A4", "B2"),
+    ]
+    db["ndr_events"].docs += [{"awb": "A1", "brand_id": "B1", "reason_code": "CUSTOMER_UNAVAILABLE"}] * 2
+    for n, status in ((1, "resolved"), (2, "resolved"), (3, "open")):
+        db["conversations"].docs.append({"conversation_id": f"C{n}", "awb": f"A{n}", "status": status,
+                                         "language": "hi" if n == 1 else None, "created_at": T0})
+    db["conversations"].docs[2]["human_takeover"] = True
+
+    def stage(awb, name, minutes, **metadata):
+        db["shipment_timeline"].docs.append(
+            {"awb": awb, "stage": name, "created_at": T0 + timedelta(minutes=minutes), "metadata": metadata}
+        )
+
+    stage("A1", "ndr_received", 0)
+    stage("A1", "contacted", 5)
+    stage("A1", "closed", 30, status="resolved")
+    stage("A2", "contacted", 5)
+    stage("A2", "closed", 60, status="resolved")  # no ndr_received: starts with the conversation
+    stage("A3", "closed", 1, status="opted_out")
+    for awb, action, minute, status in (
+        ("A1", "reattempt", 10, "SUCCEEDED"), ("A2", "reattempt", 10, "SUCCEEDED"),
+        ("A2", "rto", 20, "SUCCEEDED"), ("A3", "reattempt", 10, "UNKNOWN"),
+    ):
+        db["tms_operations"].docs.append({"awb": awb, "operation_type": action, "status": status,
+                                          "completed_at": T0 + timedelta(minutes=minute)})
+    db["agent_states"].docs.append(
+        {"conversation_id": "C3", "state_snapshot": {"outcome": {"action": "reattempt", "success": False}}}
+    )
+    db["messages"].docs += [{"awb": "A1", "role": "assistant"}] * 3 + [{"awb": "A1", "role": "customer"}]
+    db["reminders"].docs.append({"awb": "A2", "voice_status": "called"})
+
+    body = (await api.get("/api/metrics", headers=B1)).json()
+    assert {name: body[name] for name in body if not isinstance(body[name], list)} == {
+        "total_ndrs": 3, "contacted_count": 2, "resolved_count": 2, "rescued_count": 1, "rescued_pct": 33.3,
+        "avg_resolution_minutes": 45.0, "escalations": 1, "estimated_cost_inr": 4.5,
+    }
+    assert body["ndr_reasons"] == [
+        {"name": "CUSTOMER_UNAVAILABLE", "value": 2}, {"name": "WRONG_ADDRESS", "value": 1},
+    ]
+    assert {o["name"]: o["value"] for o in body["outcomes"]} == {"reattempt": 1, "rto": 1, "unconfirmed": 1}
+    assert {o["name"]: o["value"] for o in body["languages"]} == {"hi": 1, "ta": 1, "unknown": 1}
+    assert (await api.get("/api/metrics")).json()["total_ndrs"] == 4
+
+
+@pytest.mark.asyncio
+async def test_metrics_without_data(api) -> None:
+    body = (await api.get("/api/metrics")).json()
+    assert body["total_ndrs"] == 0 and body["rescued_pct"] == 0 and body["avg_resolution_minutes"] is None
+
+
+# --- Brand settings and health -----------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_brand_config_read_and_partial_update(api, db) -> None:
+    db["shipments"].docs.append(shipment("A1"))
+    before = (await api.get("/api/brands/B1/config")).json()
+    assert len(before["languages"]) == 4 and "rto" in before["allowed_actions"]
+    after = (await api.put("/api/brands/B1/config", headers=B1, json={"allowed_actions": ["reattempt"]})).json()
+    assert after["allowed_actions"] == ["reattempt"] and after["tone"] == before["tone"]
+    await api.put("/api/brands/B1/config", json={"tone": "playful", "languages": ["en", "ta"]})
+    assert (await api.get("/api/brands/B1/config")).json() == {
+        "brand_id": "B1", "name": before["name"], "tone": "playful",
+        "allowed_actions": ["reattempt"], "languages": ["en", "ta"],
+    }
+    assert len(db["brands"].docs) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body", [{}, {"allowed_actions": ["refund"]}, {"languages": []}, {"tone": " "}, {"name": "x"}]
+)
+async def test_invalid_brand_config(api, db, body) -> None:
+    db["shipments"].docs.append(shipment("A1"))
+    assert (await api.put("/api/brands/B1/config", json=body)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_unknown_or_foreign_tenant_brand_is_not_found(api, db) -> None:
+    db["brands"].docs.append({"brand_id": "B1", "tenant_id": "T1"})
+    assert (await api.get("/api/brands/NOPE/config")).status_code == 404
+    assert (await api.get("/api/brands/B1/config", headers={"X-Tenant-Id": "T2"})).status_code == 404
+    assert (await api.get("/api/brands/B1/config", headers={"X-Tenant-Id": "T1"})).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("url", "key", "expected"),
+    [("http://t", "k", "configured"), ("http://t", "", "not_configured"), ("", "k", "not_configured")],
+)
+async def test_health_reports_tms_configuration(api, url, key, expected) -> None:
+    app.dependency_overrides[get_settings] = lambda: Settings(tms_base_url=url, tms_api_key=key, redis_url="")
+    with patch("app.api.routes.health.mongo_manager.ping", AsyncMock(return_value={"connected": True})):
+        integrations = (await api.get("/health")).json()["integrations"]
+    assert integrations == {"tms_configured": expected == "configured", "tms_status": expected}
+
+
+@pytest.mark.asyncio
+async def test_operator_status_survives_customer_message(api, db) -> None:
+    db["shipments"].docs.append(shipment("A1"))
+    await api.post("/api/shipments/A1/takeover", json={"active": True})
+    await accept_customer_message(db, "A1", "hello")
+    assert turn_status(db["conversations"].docs[0]) == "human_takeover"

@@ -1,80 +1,151 @@
-"""Basic shipment read endpoints backed by MongoDB (no fabricated records)."""
+"""Shipment list, full shipment view and human takeover."""
 
-from typing import Any, Dict, Optional
+import re
+from datetime import date, datetime, time, timedelta
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Query
-from pymongo import DESCENDING
+from fastapi import APIRouter, Query, status as http_status
+from pydantic import BaseModel, StringConstraints
+from pymongo import ASCENDING, DESCENDING
 from pymongo.errors import PyMongoError
 
-from app.core.exceptions import DatabaseUnavailableError, ResourceNotFoundError
+from app.agent.safety import IST
+from app.agent.schemas import Language
+from app.api.dependencies import Database, Scope, forbidden, get_scoped_shipment
+from app.core.exceptions import DatabaseUnavailableError
 from app.database.indexes import serialize_mongo_doc
-from app.database.mongodb import Collections, mongo_manager
+from app.database.mongodb import mongo_manager
+from app.services.chat import get_history, send_operator_message, set_takeover, turn_status
+from app.services.timeline import get_timeline
 
 router = APIRouter(prefix="/shipments", tags=["Shipments"])
+
+_OPERATION_FIELDS = (
+    "idempotency_key", "operation_type", "status", "reconciled", "attempt_count", "last_error",
+    "created_at", "updated_at", "completed_at",
+)
+
+
+class TakeoverRequest(BaseModel):
+    active: bool
+
+
+class OperatorReply(BaseModel):
+    content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 
 
 @router.get("", summary="List shipments with pagination and optional filters")
 async def list_shipments(
-    status: Optional[str] = Query(default=None, description="Filter by shipment status"),
-    brand_id: Optional[str] = Query(default=None, description="Filter by brand ID"),
-    awb: Optional[str] = Query(default=None, description="Filter by exact AWB"),
-    limit: int = Query(default=20, ge=1, le=100, description="Page size"),
-    skip: int = Query(default=0, ge=0, description="Number of records to skip"),
-) -> Dict[str, Any]:
-    """Return paginated shipments from MongoDB, or an empty result when none exist."""
-    db = mongo_manager.database
-    if db is None:
-        return {
-            "items": [],
-            "total": 0,
-            "limit": limit,
-            "skip": skip,
-            "database_connected": False,
-        }
+    scope: Scope,
+    awb: Annotated[str | None, Query(max_length=64, description="Part of an AWB")] = None,
+    brand: Annotated[str | None, Query(description="Brand ID or name")] = None,
+    ndr_reason: str | None = None,
+    language: Language | None = None,
+    status: str | None = None,
+    date_from: Annotated[date | None, Query(description="First day, IST")] = None,
+    date_to: Annotated[date | None, Query(description="Last day, IST, included")] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    skip: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    """Return one page of shipments, newest first, each with its conversation status."""
+    database = mongo_manager.database
+    page = {"items": [], "total": 0, "limit": limit, "skip": skip, "database_connected": database is not None}
+    if database is None:
+        return page
 
-    query: Dict[str, Any] = {}
+    clauses: list[dict[str, Any]] = [scope.query] if scope.query else []
     if status:
-        query["status"] = status
-    if brand_id:
-        query["brand_id"] = brand_id
+        clauses.append({"status": status})
     if awb:
-        query["awb"] = awb
+        clauses.append({"awb": {"$regex": re.escape(awb.strip()), "$options": "i"}})
+    if brand:
+        clauses.append({"$or": [{"brand_id": brand}, {"brand_name": brand}]})
+    if ndr_reason:
+        clauses.append({"$or": [{"reason_code": ndr_reason}, {"metadata.reason_code": ndr_reason}]})
+    if language:
+        clauses.append({"preferred_language": language.value})
+    if date_from:
+        clauses.append({"created_at": {"$gte": datetime.combine(date_from, time.min, IST)}})
+    if date_to:
+        next_day = datetime.combine(date_to, time.min, IST) + timedelta(days=1)
+        clauses.append({"created_at": {"$lt": next_day}})
+    query = {"$and": clauses} if clauses else {}
 
     try:
-        collection = db[Collections.SHIPMENTS]
-        total = await collection.count_documents(query)
+        # A brand outside the scope is refused, not shown as an empty list.
+        if brand and scope.brand_id and brand != scope.brand_id:
+            own = await database["shipments"].find_one({**scope.query, "brand_name": brand})
+            if own is None:
+                raise forbidden("The requested brand does not match your scope.")
+        page["total"] = await database["shipments"].count_documents(query)
         cursor = (
-            collection.find(query)
-            .sort("created_at", DESCENDING)
+            database["shipments"]
+            .find(query)
+            .sort([("created_at", DESCENDING), ("_id", DESCENDING)])
             .skip(skip)
             .limit(limit)
         )
-        raw_items = await cursor.to_list(length=limit)
+        shipments = await cursor.to_list(length=limit)
+        found = (
+            database["conversations"]
+            .find({"awb": {"$in": [shipment["awb"] for shipment in shipments]}})
+            .sort([("created_at", ASCENDING)])  # the latest one wins below
+        )
+        conversations = {c["awb"]: c for c in await found.to_list(length=None)}
     except PyMongoError as exc:
         raise DatabaseUnavailableError(f"Failed to query shipments: {type(exc).__name__}") from exc
 
+    for shipment in shipments:
+        item, conversation = serialize_mongo_doc(shipment), conversations.get(shipment["awb"])
+        item["conversation"] = conversation and {
+            **{name: conversation.get(name) for name in ("conversation_id", "status", "language", "updated_at")},
+            "turn_status": turn_status(conversation),
+        }
+        page["items"].append(item)
+    return page
+
+
+@router.get("/{awb}", summary="Get a shipment with its chat, timeline and TMS operations")
+async def get_shipment(awb: str, scope: Scope, database: Database) -> dict[str, Any]:
+    """Return everything stored about one shipment, or 404."""
+    try:
+        shipment = await get_scoped_shipment(database, awb, scope)
+        chat = await get_history(database, awb)
+        timeline = await get_timeline(database, awb)
+        cursor = database["tms_operations"].find({"awb": awb}).sort([("created_at", ASCENDING)])
+        operations = await cursor.to_list(length=None)
+    except PyMongoError as exc:
+        raise DatabaseUnavailableError(f"Failed to fetch shipment: {type(exc).__name__}") from exc
     return {
-        "items": [serialize_mongo_doc(doc) for doc in raw_items],
-        "total": total,
-        "limit": limit,
-        "skip": skip,
-        "database_connected": True,
+        "data": serialize_mongo_doc(shipment),
+        **{name: value for name, value in chat.items() if name != "awb"},
+        "timeline": [serialize_mongo_doc(entry) for entry in timeline],
+        # The stored TMS response is left out because it can hold customer details.
+        "tms_operations": [{name: op.get(name) for name in _OPERATION_FIELDS} for op in operations],
     }
 
 
-@router.get("/{awb}", summary="Get shipment by AWB")
-async def get_shipment(awb: str) -> Dict[str, Any]:
-    """Return a single shipment matching `awb`, or 404 if not found."""
-    db = mongo_manager.database
-    if db is None:
-        raise DatabaseUnavailableError("MongoDB is not initialized.")
-
+@router.post("/{awb}/takeover", summary="Pause the agent for a person, or release it")
+async def takeover(awb: str, body: TakeoverRequest, scope: Scope, database: Database) -> dict[str, Any]:
     try:
-        doc = await db[Collections.SHIPMENTS].find_one({"awb": awb})
+        await get_scoped_shipment(database, awb, scope)
+        conversation = await set_takeover(database, awb, body.active)
     except PyMongoError as exc:
-        raise DatabaseUnavailableError(f"Failed to fetch shipment: {type(exc).__name__}") from exc
+        raise DatabaseUnavailableError(f"Failed to update takeover: {type(exc).__name__}") from exc
+    return {
+        "awb": awb,
+        "human_takeover": bool(conversation["human_takeover"]),
+        "turn_status": turn_status(conversation),
+    }
 
-    if doc is None:
-        raise ResourceNotFoundError("Shipment", awb)
 
-    return {"data": serialize_mongo_doc(doc)}
+@router.post(
+    "/{awb}/reply", status_code=http_status.HTTP_201_CREATED, summary="Send a reply written by a person"
+)
+async def reply(awb: str, body: OperatorReply, scope: Scope, database: Database) -> dict[str, str]:
+    """Store the reply and pause the agent. Returns 409 when the customer has opted out."""
+    try:
+        await get_scoped_shipment(database, awb, scope)
+        return {"message_id": await send_operator_message(database, awb, body.content)}
+    except PyMongoError as exc:
+        raise DatabaseUnavailableError(f"Failed to send reply: {type(exc).__name__}") from exc

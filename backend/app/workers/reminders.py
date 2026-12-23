@@ -36,7 +36,7 @@ EnqueueFn = Callable[[str, datetime], Awaitable[None]]  # (conversation_id, when
 
 
 def reminder_id(conversation_id: str) -> str:
-    """Fixed `_id`, so MongoDB itself refuses a second reminder for a conversation."""
+    """Fixed `_id`, so a conversation can only ever have one reminder record."""
     return f"{conversation_id}:1"
 
 
@@ -75,13 +75,14 @@ async def contact_block_reason(
     return "customer_replied" if reply else None
 
 
-async def enqueue_task(name: str, conversation_id: str, when: datetime) -> None:
+async def enqueue_task(name: str, conversation_id: str, when: datetime, *extra: str) -> None:
     """Publish a delayed task without blocking the event loop."""
-    await asyncio.to_thread(celery_app.send_task, name, args=[conversation_id], eta=when)
+    await asyncio.to_thread(celery_app.send_task, name, args=[conversation_id, *extra], eta=when)
 
 
 async def _enqueue_reminder(conversation_id: str, when: datetime) -> None:
-    await enqueue_task(REMINDER_TASK, conversation_id, when)
+    # The task carries its due time, so one left over from a cancelled reminder can be told apart.
+    await enqueue_task(REMINDER_TASK, conversation_id, when, when.isoformat())
 
 
 async def _enqueue_voice(conversation_id: str, when: datetime) -> None:
@@ -104,12 +105,17 @@ async def schedule_reminder(
     delay: timedelta = REMINDER_DELAY,
     enqueue: EnqueueFn = _enqueue_reminder,
 ) -> bool:
-    """Schedule the only reminder. Returns False if blocked or if one was ever scheduled."""
+    """Schedule the reminder. Returns False if blocked, already scheduled or already sent.
+
+    A reminder cancelled before it was sent can be scheduled again, so a customer
+    still gets at most one.
+    """
     conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
     if block_reason(conversation):
         return False
     now = datetime.now(timezone.utc)
     due_at = next_contact_time(now + delay)
+    due_at = due_at.replace(microsecond=due_at.microsecond // 1000 * 1000)  # MongoDB keeps milliseconds
     reminders, key = database["reminders"], reminder_id(conversation_id)
     try:
         await reminders.insert_one(
@@ -126,12 +132,25 @@ async def schedule_reminder(
             }
         )
     except DuplicateKeyError:
-        return False
+        requeued = await reminders.update_one(
+            {"_id": key, "status": "cancelled", "sent_at": None},  # None also matches a missing field
+            {
+                "$set": {
+                    "status": "scheduled",
+                    "due_at": due_at,
+                    "metadata": {},
+                    "created_at": now,  # replies are counted from here, so older ones do not cancel it
+                    "updated_at": now,
+                }
+            },
+        )
+        if not requeued.matched_count:
+            return False
     try:
         await enqueue(conversation_id, due_at)
     except Exception:
         # Nothing was queued, so free the slot for another try.
-        await reminders.delete_one({"_id": key, "status": "scheduled"})
+        await reminders.delete_one({"_id": key, "status": "scheduled", "due_at": due_at})
         raise
     return True
 
@@ -167,13 +186,18 @@ async def send_reminder(
     *,
     send: SendFn = mock_send,
     enqueue_voice: EnqueueFn = _enqueue_voice,
+    due_at: datetime | None = None,
 ) -> str:
-    """Send the reminder once and queue the voice fallback. Returns the final status."""
+    """Send the reminder once and queue the voice fallback. Returns the final status.
+
+    With `due_at`, only the reminder scheduled for that time is sent.
+    """
     reminders, query = database["reminders"], {"_id": reminder_id(conversation_id)}
     started = datetime.now(timezone.utc)
     # Claim before checking: only one worker proceeds, and a failed send is never repeated.
+    expected = {**query, "status": "scheduled"} | ({"due_at": due_at} if due_at else {})
     claimed = await reminders.update_one(
-        {**query, "status": "scheduled"}, {"$set": {"status": "sending", "updated_at": started}}
+        expected, {"$set": {"status": "sending", "updated_at": started}}
     )
     if not claimed.matched_count:
         return "skipped"
@@ -209,5 +233,6 @@ async def send_reminder(
 
 
 @celery_app.task(name=REMINDER_TASK, autoretry_for=(PyMongoError,), retry_backoff=True, max_retries=3)
-def send_reminder_task(conversation_id: str) -> str:
-    return run_with_database(lambda database: send_reminder(database, conversation_id))
+def send_reminder_task(conversation_id: str, due_at: str | None = None) -> str:
+    due = datetime.fromisoformat(due_at) if due_at else None
+    return run_with_database(lambda database: send_reminder(database, conversation_id, due_at=due))

@@ -1,16 +1,12 @@
-"""Runs one customer message through the agent with MongoDB and the TMS connected."""
+"""Connects the agent graph to MongoDB and the TMS. Chat turns are run by app/services/chat.py."""
 
-import asyncio
 from datetime import datetime, timezone
 from typing import Any
-from weakref import WeakValueDictionary
 
 from pymongo.asynchronous.database import AsyncDatabase
 
-from app.agent.graph import compile_agent_graph
-from app.agent.nodes import ExecuteFn, LLMCallable, LoadFn, SaveFn, openai_llm, parse_timestamp
-from app.agent.schemas import BrandConfig, ProposedAction
-from app.agent.state import AgentMessage, AgentState
+from app.agent.nodes import ExecuteFn, LoadFn, SaveFn, parse_timestamp
+from app.agent.schemas import ProposedAction
 from app.integrations.tms.client import TMSClient
 from app.services.resolution import (
     OperationStatus,
@@ -19,10 +15,6 @@ from app.services.resolution import (
     execute_tms_resolution,
 )
 from app.workers.reminders import auto_cancel_reminder
-
-# Turns of one conversation run one at a time, so two quick messages cannot overwrite each other.
-# This covers a single process only.
-_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 # The conversations collection uses "open" for anything unfinished.
 _CONVERSATION_STATUS = {"pending": "open", "in_progress": "open"}
@@ -77,12 +69,16 @@ def make_save(database: AsyncDatabase) -> SaveFn:
         for flag in ("opted_out", "human_takeover"):
             # Only ever switched on here: an operator may have taken over during this turn.
             (changes if snapshot[flag] else defaults)[flag] = snapshot[flag]
+        if snapshot["status"] == "escalated":
+            changes["escalated_at"] = now
         await database["conversations"].update_one(
             {"conversation_id": conversation_id}, {"$set": changes, "$setOnInsert": defaults}, upsert=True
         )
         await auto_cancel_reminder(database, conversation_id)
 
         for sequence, message in enumerate(snapshot["messages"]):
+            if message.get("id"):
+                continue  # stored when it arrived
             created_at = parse_timestamp(message.get("timestamp")).astimezone(timezone.utc)
             await database["messages"].update_one(
                 {"_id": f"{conversation_id}:{sequence}"},
@@ -92,6 +88,8 @@ def make_save(database: AsyncDatabase) -> SaveFn:
                         "sequence": sequence,
                         "role": message["role"],
                         "content": message["content"],
+                        "awb": snapshot.get("awb"),
+                        "language": snapshot.get("language"),
                         "channel": "web_whatsapp",
                         "created_at": created_at,
                         "updated_at": now,
@@ -114,36 +112,3 @@ def make_save(database: AsyncDatabase) -> SaveFn:
         )
 
     return save
-
-
-async def run_agent_turn(
-    database: AsyncDatabase,
-    tms_client: TMSClient,
-    *,
-    conversation_id: str,
-    awb: str,
-    brand_config: BrandConfig,
-    text: str,
-    timestamp: str | None = None,
-    llm: LLMCallable = openai_llm,
-    api_key: str | None = None,
-) -> AgentState:
-    """Process one customer message. The last message is the reply, if one was written."""
-    message: AgentMessage = {
-        "role": "customer",
-        "content": text,
-        "timestamp": timestamp or datetime.now(timezone.utc).isoformat(),
-    }
-    graph = compile_agent_graph(
-        llm, make_load(database), make_save(database), make_execute(database, tms_client, api_key=api_key)
-    )
-    lock = _locks.setdefault(conversation_id, asyncio.Lock())
-    async with lock:
-        return await graph.ainvoke(
-            {
-                "conversation_id": conversation_id,
-                "awb": awb,
-                "brand_config": brand_config,
-                "messages": [message],
-            }
-        )

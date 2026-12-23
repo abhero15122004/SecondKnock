@@ -206,13 +206,14 @@ async def _finish(
     *,
     error: str | None = None,
     response: dict[str, Any] | None = None,
+    reconciled: bool = False,
 ) -> ResolutionResult:
     """Store the final status. A failure never overwrites a success saved by a parallel call."""
     now = datetime.now(timezone.utc)
     query: dict[str, Any] = {"idempotency_key": key}
     changes: dict[str, Any] = {"status": status.value, "last_error": error, "updated_at": now}
     if status is OperationStatus.SUCCEEDED:
-        changes |= {"completed_at": now, "metadata.tms_response": response}
+        changes |= {"completed_at": now, "metadata.tms_response": response, "reconciled": reconciled}
     else:
         query["status"] = {"$ne": OperationStatus.SUCCEEDED.value}
     updated = await operations.update_one(query, {"$set": changes})
@@ -308,7 +309,7 @@ async def execute_tms_resolution(
             # After a supersede, history also holds the older identical request, so it proves nothing.
             if shipment_reflects(shipment, action_type, payload, include_history=not superseded):
                 return await _finish(
-                    operations, action_type, key, OperationStatus.SUCCEEDED, response=shipment
+                    operations, action_type, key, OperationStatus.SUCCEEDED, response=shipment, reconciled=True
                 )
         await operations.update_one(
             {"idempotency_key": key, "status": {"$ne": OperationStatus.SUCCEEDED.value}},

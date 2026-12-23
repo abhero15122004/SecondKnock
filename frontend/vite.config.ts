@@ -3,6 +3,8 @@ import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 export default defineConfig({
+  // The project keeps one .env in the repository root. Only VITE_ variables reach the browser.
+  envDir: "..",
   plugins: [react(), tailwindcss()],
   server: {
     host: "0.0.0.0",

@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     )
     log_level: str = "INFO"
 
+    # Shared key for /api routes; may be empty only in local environments
+    app_api_key: str = ""
+
     # CORS (comma-separated string parsed via property)
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
 
@@ -59,6 +62,10 @@ class Settings(BaseSettings):
     tms_timeout_seconds: float = Field(default=15.0, gt=0.0, le=120.0)
     tms_max_retries: int = Field(default=3, ge=0, le=10)
     tms_rate_limit_per_minute: int = Field(default=28, ge=1)
+
+    # Assumed unit costs for the dashboard estimate; replace with real rates
+    cost_per_agent_reply_inr: float = Field(default=0.5, ge=0)
+    cost_per_voice_call_inr: float = Field(default=3.0, ge=0)
 
     # AI / LLM provider (not invoked in Day 1 setup)
     openai_api_key: str = ""

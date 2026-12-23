@@ -3,6 +3,7 @@ import { NavLink, Outlet, useLocation } from "react-router-dom";
 import {
   LayoutDashboard,
   Menu,
+  MessageCircle,
   MessageSquare,
   Package,
   Settings,
@@ -11,35 +12,48 @@ import {
 } from "lucide-react";
 
 const NAV_ITEMS = [
-  { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+  { to: "/ops", label: "Dashboard", icon: LayoutDashboard, end: false },
   { to: "/shipments", label: "Shipments", icon: Package, end: false },
   { to: "/conversations", label: "Conversations", icon: MessageSquare, end: false },
+  { to: "/chat", label: "Customer Chat", icon: MessageCircle, end: false },
   { to: "/settings", label: "Settings", icon: Settings, end: false },
 ];
 
 const PAGE_TITLES: Record<string, { title: string; subtitle: string }> = {
-  "/": {
-    title: "Dashboard",
-    subtitle: "Foundation overview and system readiness",
+  "/ops": {
+    title: "Operations Dashboard",
+    subtitle: "Failed deliveries, outcomes and cost",
   },
   "/shipments": {
     title: "Shipments",
-    subtitle: "NDR shipment tracking (pending TMS integration)",
+    subtitle: "Search and filter failed deliveries",
   },
   "/conversations": {
     title: "Conversations",
-    subtitle: "Multilingual customer chat and human takeover (pending setup)",
+    subtitle: "Customer chats and human takeover",
+  },
+  "/chat": {
+    title: "Customer Chat",
+    subtitle: "What the customer sees",
   },
   "/settings": {
-    title: "Settings",
-    subtitle: "Environment configuration and integration status",
+    title: "Brand Settings",
+    subtitle: "Agent tone, actions and languages for each brand",
   },
 };
+
+function pageTitle(pathname: string) {
+  const [, section, awb] = pathname.split("/");
+  if (section === "ops" && awb) {
+    return { title: "Shipment", subtitle: "Chat, extracted details, TMS operations and timeline" };
+  }
+  return PAGE_TITLES[section ? `/${section}` : "/ops"];
+}
 
 export function Layout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const location = useLocation();
-  const pageMeta = PAGE_TITLES[location.pathname] ?? {
+  const pageMeta = pageTitle(location.pathname) ?? {
     title: "Dellivery NDR Rescue",
     subtitle: "Operations Console",
   };
@@ -94,7 +108,7 @@ export function Layout() {
               onClick={() => setSidebarOpen(false)}
               className={({ isActive }) =>
                 `flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  isActive
+                  isActive || (to === "/ops" && location.pathname === "/")
                     ? "bg-indigo-600 text-white shadow-sm"
                     : "text-slate-300 hover:bg-slate-800 hover:text-white"
                 }`
@@ -107,8 +121,8 @@ export function Layout() {
         </nav>
 
         <div className="border-t border-slate-800 px-4 py-3 text-xs text-slate-400">
-          <div className="font-medium text-slate-300">Setup Phase</div>
-          <div className="mt-0.5">v0.1.0 &middot; Foundation</div>
+          <div className="font-medium text-slate-300">Operations Console</div>
+          <div className="mt-0.5">v0.1.0</div>
         </div>
       </aside>
 
@@ -132,13 +146,6 @@ export function Layout() {
                 {pageMeta.subtitle}
               </p>
             </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-800">
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-              Foundation Setup
-            </span>
           </div>
         </header>
 

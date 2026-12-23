@@ -60,6 +60,7 @@ async def health_check(
     db_connected = bool(db_status.get("connected"))
     redis_healthy = (not redis_status.get("configured")) or bool(redis_status.get("connected"))
     all_healthy = db_connected and redis_healthy
+    tms_configured = bool(settings.tms_base_url and settings.tms_api_key)
 
     if not all_healthy:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
@@ -75,7 +76,7 @@ async def health_check(
         "database": db_status,
         "redis": redis_status,
         "integrations": {
-            "tms_configured": bool(settings.tms_base_url),
-            "tms_status": "foundation_only",
+            "tms_configured": tms_configured,
+            "tms_status": "configured" if tms_configured else "not_configured",
         },
     }

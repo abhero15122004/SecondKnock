@@ -28,6 +28,7 @@ class AgentMessage(TypedDict):
     role: Literal["customer", "assistant", "operator", "system"]
     content: str
     timestamp: NotRequired[str]  # ISO 8601; naive values are IST
+    id: NotRequired[str]  # set when the message is already in the messages collection
 
 
 class AgentState(TypedDict, total=False):

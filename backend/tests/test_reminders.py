@@ -18,6 +18,7 @@ from app.workers.celery_app import celery_app
 from app.workers.reminders import (
     REMINDER_TEXTS,
     auto_cancel_reminder,
+    cancel_reminder,
     next_contact_time,
     schedule_reminder,
     send_reminder,
@@ -161,6 +162,37 @@ async def test_reply_before_reminder_cancels_it() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancelled_reminder_can_be_scheduled_again_until_one_is_sent() -> None:
+    h = Harness()
+    await h.schedule()
+    h.reply()
+    assert await cancel_reminder(h.db, "C1", "customer_replied")
+
+    assert sorted(await asyncio.gather(h.schedule(), h.schedule())) == [False, True]
+    assert len(h.db["reminders"].docs) == 1 and len(h.queued) == 2
+    assert h.reminder["status"] == "scheduled" and h.reminder["metadata"] == {}
+    assert await h.remind() == "sent"  # the reply before rescheduling does not cancel it
+
+    assert not await h.schedule()
+    h.reminder["status"] = "cancelled"  # sent_at alone is enough to block
+    assert not await h.schedule()
+    assert len(h.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_task_left_from_cancelled_reminder_does_not_send_early() -> None:
+    h = Harness()
+    await schedule_reminder(h.db, "C1", delay=timedelta(hours=1), enqueue=h.enqueue)
+    await cancel_reminder(h.db, "C1", "customer_replied")
+    await schedule_reminder(h.db, "C1", delay=timedelta(days=2), enqueue=h.enqueue)
+    old, new = h.queued
+    options = {"send": h.send, "enqueue_voice": h.enqueue_voice}
+    assert await send_reminder(h.db, "C1", due_at=old, **options) == "skipped"
+    assert h.sent == []
+    assert await send_reminder(h.db, "C1", due_at=new, **options) == "sent"
+
+
+@pytest.mark.asyncio
 async def test_voice_call_after_unanswered_reminder_happens_once() -> None:
     h = Harness()
     await h.schedule()
@@ -263,7 +295,9 @@ async def test_enqueue_uses_task_name_and_eta(monkeypatch: pytest.MonkeyPatch) -
     assert await schedule_reminder(h.db, "C1")
     assert await send_reminder(h.db, "C1") == "sent"
     assert [name for name, _ in published] == ["reminders.send", "voice_fallback.run"]
-    assert all(options["args"] == ["C1"] and options["eta"].tzinfo for _, options in published)
+    reminder, voice = (options for _, options in published)
+    assert reminder["args"] == ["C1", reminder["eta"].isoformat()] and voice["args"] == ["C1"]
+    assert reminder["eta"] == h.reminder["due_at"] and voice["eta"].tzinfo
 
 
 def test_tasks_run_with_their_own_database(monkeypatch: pytest.MonkeyPatch) -> None:

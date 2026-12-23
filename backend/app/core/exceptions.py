@@ -101,7 +101,8 @@ def register_exception_handlers(app: FastAPI) -> None:
             content={
                 "error": "validation_error",
                 "message": "Invalid request parameters or body.",
-                "details": exc.errors(),
+                # "ctx" can hold an exception object, which is not JSON.
+                "details": [{k: v for k, v in e.items() if k != "ctx"} for e in exc.errors()],
             },
         )
 
