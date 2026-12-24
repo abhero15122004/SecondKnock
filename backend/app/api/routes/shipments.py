@@ -31,6 +31,12 @@ def _public_shipment(shipment: dict[str, Any]) -> dict[str, Any]:
     return serialize_mongo_doc({name: value for name, value in shipment.items() if name != "customer_key"})
 
 
+def _needs_human(shipment: dict[str, Any], conversation: dict[str, Any] | None) -> bool:
+    """The rule of the `needs_human` filter: a person has taken over, or the case was escalated."""
+    chat = conversation or {}
+    return bool(chat.get("human_takeover")) or "escalated" in (chat.get("status"), shipment.get("status"))
+
+
 class TakeoverRequest(BaseModel):
     active: bool
 
@@ -47,6 +53,7 @@ async def list_shipments(
     ndr_reason: str | None = None,
     language: Language | None = None,
     status: str | None = None,
+    needs_human: Annotated[bool, Query(description="Only escalated cases and human takeovers")] = False,
     date_from: Annotated[date | None, Query(description="First day, IST")] = None,
     date_to: Annotated[date | None, Query(description="Last day, IST, included")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -74,9 +81,14 @@ async def list_shipments(
     if date_to:
         next_day = datetime.combine(date_to, time.min, IST) + timedelta(days=1)
         clauses.append({"created_at": {"$lt": next_day}})
-    query = {"$and": clauses} if clauses else {}
 
     try:
+        if needs_human:
+            waiting = {"$or": [{"human_takeover": True}, {"status": "escalated"}]}
+            chats = await database["conversations"].find(waiting, {"awb": 1}).to_list(length=None)
+            awbs = sorted({chat["awb"] for chat in chats if chat.get("awb")})
+            clauses.append({"$or": [{"status": "escalated"}, {"awb": {"$in": awbs}}]})
+        query = {"$and": clauses} if clauses else {}
         # A brand outside the scope is refused, not shown as an empty list.
         if brand and scope.brand_id and brand != scope.brand_id:
             own = await database["shipments"].find_one({**scope.query, "brand_name": brand})
@@ -106,6 +118,7 @@ async def list_shipments(
             **{name: conversation.get(name) for name in ("conversation_id", "status", "language", "updated_at")},
             "turn_status": turn_status(conversation),
         }
+        item["needs_human"] = _needs_human(shipment, conversation)
         page["items"].append(item)
     return page
 

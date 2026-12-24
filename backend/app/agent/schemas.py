@@ -24,6 +24,7 @@ class Intent(str, Enum):
     STATUS_ENQUIRY = "status_enquiry"
     OPT_OUT = "opt_out"
     ABUSE = "abuse"
+    DISCOUNT_REQUEST = "discount_request"
     OTHER = "other"
 
 

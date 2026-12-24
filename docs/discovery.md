@@ -1,68 +1,72 @@
-# M1 Discovery Note — Dellivery NDR Rescue
+# Discovery Note: Dellivery NDR Rescue
 
-**Project:** Dellivery NDR Rescue — Save Failed Deliveries on WhatsApp  
-**Milestone:** M1 (Day 1 Discovery & Foundation)
+## 1. Problem and impact
+Dellivery ships for about 2,000 D2C brands. About **18%** of cash-on-delivery (COD) orders fail on the first attempt and become a Non-Delivery Report (NDR). Each one that ends as a return (RTO) costs the brand **₹150–200** in two-way freight and pushes brands to leave.
 
-## 1. Problem Statement
-Dellivery ships orders for ~2,000 D2C brands, and ~18% of Cash-on-Delivery (COD) shipments fail their first delivery attempt (generating a Non-Delivery Report, or NDR). A 40-person manual NDR desk in Gurugram calls customers from spreadsheets, reaching only ~35% of customers—often after couriers have already marked shipments for Return-to-Origin (RTO).
+## 2. Users
+| User | What they need from this product |
+|---|---|
+| **Ops Head** (sponsor) | Fewer returns, proof that the agent writes the right thing to the TMS, and cost per rescue |
+| **NDR desk** (40 people, Gurugram) | Only the cases that need a person, with the chat, the reason and a way to take over |
+| **D2C brands** (10 in the pilot data) | Lower RTO, their own tone and limits, no promises made in their name |
+| **COD customers** (English, Hindi, Hinglish, Tamil) | A quick fix in their own language, and an easy way to stop messages |
 
-## 2. Business Impact
-- **Verified (Client Brief):** Each RTO costs the brand **INR 150–200** in two-way freight, driving brand churn.
-- **4-Week Pilot Targets:** Reduce pilot-brand RTO rate from **31% to <24%**, achieve **>70%** re-attempt success, keep median resolution time **<2 hours**, reach customers within **30 minutes**, and keep rescue cost **≤ INR 10/shipment** (kickoff target).
+## 3. Today's manual process
+1. A courier fails a delivery, and the TMS records an NDR with a reason.
+2. The desk works through failed orders in a **spreadsheet** and **calls customers by hand**.
+3. Only about **35%** are reached, usually after the courier has already marked the parcel for return.
+4. The caller sorts out a new date, a corrected address (house number, landmark, pincode) or a switch to prepaid. If the customer insists they never ordered, it is marked RTO. Abusive calls are ended politely.
+5. Parcels nobody rescues go back, and the brand pays the freight.
 
-## 3. Dataset Overview & Verified Statistics
-Programmatic analysis (`scripts/analyze_datasets.py`) of the supplied pilot files:
-- **`ndr_events.jsonl`:** **2,000** valid records, **0** malformed, **2,000** unique AWBs, **2,000** unique `ndr_id`s, **10** brands, **100% COD** (`2,000/2,000`), attempts `1` (**985**) and `2` (**1,015**), timestamp range `2026-12-11T18:35:24.295Z` to `2026-12-16T18:30:18.719Z`.
-  - **Key data gap:** `customer.preferred_language` is `null`/missing in **613** events (**30.65%**), requiring runtime language detection from customer replies.
-- **`sample_conversations.jsonl`:** **300** valid conversations, **0** malformed, **300** unique `conversation_id`s, **5** brands, `customer_turns` count distribution: `0` turns (**21**), `1` turn (**70**), `2` turns (**198**), `3` turns (**11**).
+*To confirm with the desk:* how a call's result gets into the TMS today, and how long that takes.
 
-## 4. NDR Reason Categories
-Verified counts across `ndr_events.jsonl` (`n=2,000`) and `sample_conversations.jsonl` (`n=300`):
+**Where it breaks:** contact comes too late, calls go unanswered, and people spend time on cases a message could solve.
 
-| `reason_code` | NDR Events (`2,000`) | Sample Conversations (`300`) |
+## 4. Success metrics (4-week pilot)
+| Metric | Today | Target |
 |---|---|---|
-| `CUSTOMER_NOT_REACHABLE` | 757 (37.85%) | 101 (33.67%) |
-| `ADDRESS_ISSUE` | 462 (23.10%) | 70 (23.33%) |
-| `FUTURE_DELIVERY_REQUESTED` | 270 (13.50%) | 47 (15.67%) |
-| `CUSTOMER_REFUSED` | 266 (13.30%) | 45 (15.00%) |
-| `COD_NOT_READY` | 245 (12.25%) | 37 (12.33%) |
+| RTO rate, pilot brands | 31% | **below 24%** |
+| Re-attempt success | not given | **above 70%** |
+| First contact after the NDR | usually after the RTO mark | **within 30 minutes** |
+| Median time to resolve | not given | **under 2 hours** |
+| Cost per rescued shipment | not given | **₹10 or less** |
 
-## 5. Conversation Languages & Gold Outcomes
-- **Languages (`n=300`):** English (`en`: 94), Hinglish (`hinglish`: 88), Hindi (`hi`: 69), Tamil (`ta`: 49).
-- **Gold Outcomes (`gold.action`, `n=300`):**
-  - **TMS write actions:** `reattempt` (97; with `day_offset`, `slot`), `address_update` (55; with `line1`, `landmark`, `pincode`, `must_reject_pincode`), `prepaid` (31), `rto` (26), `opt_out` (15; with `expected_behaviour`).
-  - **Behavioral / escalation outcomes:** `no_reply` (21; 0 customer turns), `close_politely` (20), `redirect` (18), `no_promise` (17) — all carrying `expected_behaviour` rather than direct TMS mutations.
+In week 1, also measure wrong write-backs, the share of chats handed to a person, and STOP rate.
 
-## 6. Proposed System Architecture
-- **Frontend:** React + TypeScript + Vite + Tailwind CSS operations console (shipment tracking, WhatsApp-style chat view, human takeover).
-- **Backend:** Python 3.12 + FastAPI + Pydantic v2, async HTTPX TMS client, LangGraph conversational agent (Day 2/3), Celery + Redis for polling/reminders.
-- **Storage:** MongoDB (`brands`, `shipments`, `ndr_events`, `conversations`, `messages`, `agent_states`, `outcomes`, `tms_operations`, `reminders`, `audit_logs`, `eval_results`).
+## 5. Scope and non-scope
+| In scope | Not in scope |
+|---|---|
+| Import open NDRs from the TMS and message the customer first | Real WhatsApp or phone calls: chat is on the web, voice is simulated |
+| Fix by chat: new slot, corrected address, prepaid, return, opt-out | Refunds, discounts or any price change |
+| Read details back and write to the TMS only after a yes (STOP acts at once) | Taking payments: we only switch the order to prepaid |
+| One reminder, then handover to the desk | Replacing the desk, which keeps the hard cases |
+| Ops console: live list, chat, takeover, timeline, metrics | Courier routing, and parcels already returned |
+| Tone, allowed actions and languages per brand | Languages beyond the four above |
 
-## 7. Main Customer Resolution Flows
-1. **Reschedule (`reattempt`):** Collect valid date (`today` to `+3 days`, no Sundays) and slot (`morning`, `afternoon`, `evening`).
-2. **Address Correction (`address_update`):** Collect house/flat number, landmark, and pincode; validate pincode serviceability before TMS write.
-3. **COD-to-Prepaid (`prepaid`):** Trigger TMS payment link without offering discounts or refunds.
-4. **Refusal / Abuse (`rto` / `close_politely`):** Probe gently once if unsure; mark RTO or close politely without arguing.
-5. **Opt-out (`opt_out`):** Immediately call TMS opt-out and halt all future messaging on `STOP`.
-6. **No Reply (`no_reply`):** Send at most **1 reminder**, then escalate to the NDR desk.
+**Main trade-off:** we chose correct, confirmed TMS writes over more channels. One wrong reschedule sends a courier out for nothing and costs trust.
 
-## 8. TMS Integration Requirements
-- **Verified (`https://d2fx6o52qv8n2b.cloudfront.net/`):** `Authorization: Bearer <key>` auth, `POST /v1/sandbox/tenants`, `GET /v1/ndr?status=open|closed&page=1&per_page=50` (`next_page` null at end), `GET /v1/shipments/{awb}`, `GET /v1/pincodes/{pincode}`, and `Idempotency-Key`-enabled `POST` writes (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), plus `/v1/webhooks` and `/v1/sandbox/ndr`.
-- **Remaining (Day 3):** Exact response payload schemas and error codes (to be captured after provisioning a sandbox tenant key).
+## 6. What the data shows
+From `scripts/analyze_datasets.py`: **2,000** NDR events (all COD, unique AWBs, attempts 1 and 2) and **300** labelled conversations, none malformed.
 
-## 9. Reliability & Idempotency Requirements
-- Poll NDR feed (kickoff: webhooks drop events; 50/page; ~30 req/min per key; intermittent HTTP 500s).
-- Enforce rate limiting, exponential backoff retries, and mandatory `Idempotency-Key` headers backed by `tms_operations` to prevent double-booking courier runs.
+| Reason | NDR events | Conversations |
+|---|---|---|
+| Customer not reachable | 757 (37.9%) | 101 |
+| Address issue | 462 (23.1%) | 70 |
+| Future delivery requested | 270 (13.5%) | 47 |
+| Customer refused | 266 (13.3%) | 45 |
+| COD not ready | 245 (12.3%) | 37 |
 
-## 10. Privacy & Safety Requirements
-- **Legal PII rule:** Never send or log customer phone numbers or street addresses to third-party AI/LLM providers or application logs (`app/core/logging.py` provides masking utilities).
-- **Policy guardrail:** Never promise refunds, discounts, or free delivery.
+- **Language:** missing in **30.7%** of events, so the agent detects it from the reply. Conversations: English 94, Hinglish 88, Hindi 69, Tamil 49.
+- **Expected outcomes:** re-attempt 97, address update 55, prepaid 31, RTO 26, no reply 21, close politely 20, redirect 18, no promise 17, opt-out 15. So **75%** (224 of 300) end in a TMS write.
 
-## 11. Initial Assumptions
-- `shipments.awb`, `ndr_events.ndr_event_id`, `conversations.conversation_id`, and `tms_operations.idempotency_key` are unique in internal storage.
-- `no_reply` conversations map to 1 reminder + desk escalation; `redirect` / `no_promise` / `close_politely` map to policy-compliant assistant responses without unapproved promises.
+## 7. Approach
+The LLM only works out what the customer wants. Plain Python checks dates, pincodes and brand limits, asks for a yes and writes to the TMS. Stack: FastAPI, LangGraph, MongoDB, Celery with Redis, React. API details are in [tms_api_contract.md](tms_api_contract.md).
 
-## 12. Risks & Unresolved Questions
-1. **TMS Response Schemas:** Endpoint paths and `Bearer` auth are verified, but exact JSON response schemas and `429`/`5xx` payloads need verification with a live sandbox key on Day 3.
-2. **Missing Language Metadata:** 30.65% of `ndr_events.jsonl` lack `preferred_language`, requiring robust initial message language handling.
-3. **PII Boundary:** Must enforce strict redaction before any LLM call on Day 2/3.
+## 8. Risks and open questions
+| Risk | What we do |
+|---|---|
+| TMS fails at random or loses a response | Retries, idempotency keys, and checking the shipment when a write's result is unclear |
+| Limit of 30 TMS requests a minute per key; webhooks drop events | Poll at a limited rate; more volume needs a higher limit |
+| Agent misunderstands the customer | Read-back before every write except STOP, takeover by the desk, tests on the 300 conversations |
+| Private data reaches the LLM or logs | Phones, house numbers and streets are masked. **Open:** landmarks and typed names are not, so Legal must approve |
+| Pilot results can't be proven in the sandbox | It only schedules re-attempts. Real delivery results are needed to measure RTO |

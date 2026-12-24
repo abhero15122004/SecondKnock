@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import statistics
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
@@ -71,8 +72,11 @@ def read_tms_fields(record: dict[str, Any]) -> dict[str, Any]:
     return fields | {name: value for name, value in found.items() if value}
 
 
-async def save_event(database: AsyncDatabase, event: dict[str, Any]) -> bool:
-    """Upsert one event and its shipment. Returns True when the event is new."""
+async def save_event(database: AsyncDatabase, event: dict[str, Any], *, outreach: bool = False) -> bool:
+    """Upsert one event and its shipment. Returns True when the event is new.
+
+    `outreach` marks a new event for the poller, which then writes to the customer.
+    """
     fields = read_tms_fields(event)
     now, awb, event_id = datetime.now(timezone.utc), str(event["awb"]).strip(), _event_id(event)
     saved = await database["ndr_events"].update_one(
@@ -85,7 +89,9 @@ async def save_event(database: AsyncDatabase, event: dict[str, Any]) -> bool:
                 "raw_payload": safe_metadata(event),  # names, phones and addresses are masked
                 "updated_at": now,
             },
-            "$setOnInsert": {"status": "ingested", "created_at": now},
+            "$setOnInsert": {
+                "status": "ingested", "created_at": now, **({"outreach_status": "pending"} if outreach else {})
+            },
         },
         upsert=True,
     )
@@ -137,6 +143,7 @@ async def sync_ndr_events(
     page: int = 1,
     per_page: int = 50,
     max_pages: int = 5,
+    outreach: bool = False,
 ) -> dict[str, Any]:
     """Import NDR events page by page. `next_page` is set when more pages remain."""
     counts: Counter[str] = Counter()
@@ -151,7 +158,7 @@ async def sync_ndr_events(
             elif any(read_tms_fields(event).get(name) != value for name, value in scope.items()):
                 counts["out_of_scope"] += 1
             else:
-                counts["created" if await save_event(database, event) else "updated"] += 1
+                counts["created" if await save_event(database, event, outreach=outreach) else "updated"] += 1
         next_page = following if following is None or following > next_page else None
         if next_page is None:
             break
@@ -257,8 +264,10 @@ async def compute_metrics(
         "rescued_count": len(rescued),
         "rescued_pct": round(100 * len(rescued) / total, 1) if total else 0.0,
         "avg_resolution_minutes": round(sum(minutes) / len(minutes), 1) if minutes else None,
+        "median_resolution_minutes": round(statistics.median(minutes), 1) if minutes else None,
         "escalations": len(escalated),
         "estimated_cost_inr": round(cost, 2),
+        "cost_per_rescue_inr": round(cost / len(rescued), 2) if rescued else 0.0,
         "ndr_reasons": _distribution(Counter(reason or "unknown" for reason in reasons.values())),
         "outcomes": _distribution(Counter(outcomes.values())),
         "languages": _distribution(Counter(languages.get(awb) or "unknown" for awb in awbs)),

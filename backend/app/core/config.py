@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     tms_max_retries: int = Field(default=3, ge=0, le=10)
     tms_rate_limit_per_minute: int = Field(default=28, ge=1)
 
+    # Polls the TMS for new NDRs in the API process and writes to those customers first
+    enable_auto_poll: bool = False
+    auto_poll_interval_seconds: float = Field(default=300.0, ge=60)
+
     # Assumed unit costs for the dashboard estimate; replace with real rates
     cost_per_agent_reply_inr: float = Field(default=0.5, ge=0)
     cost_per_voice_call_inr: float = Field(default=3.0, ge=0)

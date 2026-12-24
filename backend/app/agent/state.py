@@ -46,6 +46,8 @@ class AgentState(TypedDict, total=False):
     entities: ExtractedEntities
     missing_fields: list[str]
     proposed_action: ProposedAction | None
+    pending_action: ProposedAction | None  # read back to the customer, not sent to the TMS yet
+    awaiting_confirmation: bool  # the last reply asked the customer to confirm `pending_action`
     validation_result: ValidationResult | None
     outcome: Outcome | None
     status: ResolutionStatus

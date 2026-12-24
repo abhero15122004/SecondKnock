@@ -9,7 +9,14 @@ from app.agent.safety import (
     SAFE_FALLBACK_REPLY,
     detect_stop_intent,
     guard_outbound_reply,
+    is_abusive,
+    is_offer_request,
     mask_pii,
+    mask_pii_with_map,
+    merge_unit,
+    drop_copied,
+    restore_address,
+    split_landmark,
     validate_reattempt_date,
 )
 from app.agent.schemas import ActionType, BrandConfig, DeliverySlot, ExtractedEntities, ProposedAction
@@ -147,3 +154,146 @@ def test_public_landmarks_stay_readable(landmark: str) -> None:
     assert mask_pii(f"flat 12, mg road, {landmark}, 411001") == (
         f"[REDACTED_ADDRESS], [REDACTED_ADDRESS], {landmark}, 411001"
     )
+
+
+# --- Reversible address masking ----------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["B-17", "House no is B-17", "b-17 green park extension", "B-17, Green Park Extension"])
+def test_letter_house_number_is_masked_whole(text: str) -> None:
+    masked = mask_pii(text)
+    assert "17" not in masked and "b-" not in masked.lower()
+    assert "17" not in mask_pii_with_map(text)[0]
+
+
+@pytest.mark.parametrize(
+    "line1",
+    [
+        "B-17, Green Park Extension",
+        "Flat 302, Shanti Apartments, Sector 21",
+        "House 14, 2nd Cross, Kamaraj Nagar",
+        "Plot 9, Lane 4, Shivaji Colony",
+    ],
+)
+def test_address_survives_dropped_and_reordered_tokens(line1: str) -> None:
+    masked, token_map = mask_pii_with_map(f"The address is wrong. It is {line1}, near SBI ATM, pincode 560038")
+    tokens = list(token_map)
+    assert tokens == [f"[ADDRESS_{n}]" for n in range(1, len(tokens) + 1)]
+    assert all(part not in masked for part in line1.split(", "))
+    for value in (", ".join(tokens), ", ".join(reversed(tokens)), tokens[0], f"{tokens[-1]}, near SBI ATM, 560038"):
+        assert restore_address(value, masked, token_map, landmark="SBI ATM") == line1
+
+
+@pytest.mark.parametrize(
+    ("address", "landmark", "expected"),
+    [
+        ("[ADDRESS_1], [ADDRESS_2], Reliance Fresh ke paas", None, ("[ADDRESS_1], [ADDRESS_2]", "Reliance Fresh")),
+        ("[ADDRESS_1], Government school के पास", None, ("[ADDRESS_1]", "Government school")),
+        ("[ADDRESS_1], Apollo Pharmacy அருகில்", None, ("[ADDRESS_1]", "Apollo Pharmacy")),
+        ("[ADDRESS_1] SBI ATM ke paas, Andheri East", None, ("[ADDRESS_1], Andheri East", "SBI ATM")),
+        ("[ADDRESS_1], HDFC Bank ke saamne", None, ("[ADDRESS_1]", "HDFC Bank ke saamne")),
+        ("[ADDRESS_1], opposite City Mall", None, ("[ADDRESS_1]", "opposite City Mall")),
+        ("SBI ATM ke paas", None, (None, "SBI ATM")),
+        ("[ADDRESS_1], near City Mall", None, ("[ADDRESS_1]", "City Mall")),
+        ("[ADDRESS_1]", "near City Mall", ("[ADDRESS_1]", "City Mall")),
+        ("[ADDRESS_1], Rose Villa", "SBI ATM ke paas", ("[ADDRESS_1], Rose Villa", "SBI ATM")),
+        ("[ADDRESS_1], Rose Villa", None, ("[ADDRESS_1], Rose Villa", None)),
+        ("[ADDRESS_1] ke paas", None, ("[ADDRESS_1] ke paas", None)),  # hidden text stays in the address
+        (None, None, (None, None)),
+    ],
+)
+def test_landmark_is_moved_out_of_the_address_line(address, landmark, expected) -> None:
+    assert split_landmark(address, landmark) == expected
+
+
+@pytest.mark.parametrize("near", ["Reliance Fresh ke paas", "Government school के पास"])
+def test_misplaced_landmark_does_not_reach_the_street_line(near) -> None:
+    masked, token_map = mask_pii_with_map(f"Flat 302, Shanti Apartments, Sector 21, {near}, pincode 226010")
+    line, landmark = split_landmark(f"[ADDRESS_1], [ADDRESS_2], [ADDRESS_3], {near}", None)
+    assert restore_address(line, masked, token_map, landmark=landmark) == "Flat 302, Shanti Apartments, Sector 21"
+    assert near.startswith(landmark)
+
+
+@pytest.mark.parametrize(
+    ("new", "known", "expected"),
+    [
+        ("Flat 14", "Flat 12, Rose Villa, Sector 21", "Flat 14, Rose Villa, Sector 21"),
+        ("house no 9A", "House 9, Lake View Colony", "house no 9A, Lake View Colony"),
+        ("Flat 14, Green Park", "Flat 12, Rose Villa", "Flat 14, Green Park"),  # a full new address
+        ("Plot 3", "Flat 12, Rose Villa", "Plot 3"),  # a different kind of place
+        ("Green Park", "Flat 12, Rose Villa", "Green Park"),
+        ("Flat 14", None, "Flat 14"),
+    ],
+)
+def test_corrected_house_number_keeps_the_rest_of_the_line(new, known, expected) -> None:
+    assert merge_unit(new, known) == expected
+
+
+READ_BACK = "Please check: new delivery address [REDACTED_ADDRESS], City Mall, Pune, 400021. Reply YES to confirm."
+
+
+@pytest.mark.parametrize(
+    ("value", "masked", "kept"),
+    [
+        ("[REDACTED_ADDRESS], City Mall, Pune", "Nahi, pincode 400051 hai", None),
+        ("[REDACTED_ADDRESS] City Mall", "No, the pincode is 400051", None),
+        ("City Mall Pune", "No, the pincode is 400051", None),
+        ("Pune", "It is in pune", "Pune"),  # the customer repeated it
+        ("Mumbai", "No, Mumbai", "Mumbai"),
+        ("[ADDRESS_1], City Mall", "No, [ADDRESS_1]", "[ADDRESS_1]"),
+        ("[ADDRESS_1], [ADDRESS_2]", "No, [ADDRESS_1], [ADDRESS_2]", "[ADDRESS_1], [ADDRESS_2]"),
+        ("Green Park", "नहीं, ग्रीन पार्क", "Green Park"),  # transliterated by the LLM, not copied from us
+        ("Pun", "x", "Pun"),  # whole words only
+        (None, "x", None),
+    ],
+)
+def test_details_copied_from_our_own_message_are_dropped(value, masked, kept) -> None:
+    assert drop_copied(value, masked, READ_BACK) == kept
+    assert drop_copied(value, masked, "") == value
+
+
+def test_only_the_address_the_llm_chose_is_restored() -> None:
+    masked, token_map = mask_pii_with_map("Not Flat 12, MG Road. Send it to Flat 14, Park Street please")
+    assert len(token_map) == 4
+    assert restore_address("[ADDRESS_3]", masked, token_map) == "Flat 14, Park Street"
+    assert restore_address("[ADDRESS_9]", masked, token_map) is None
+
+
+def test_typed_token_and_phone_are_not_restored() -> None:
+    masked, token_map = mask_pii_with_map("[ADDRESS_1] Flat 5, call 9876543210")
+    assert "9876543210" not in masked and "9876543210" not in str(token_map)
+    assert token_map == {"[ADDRESS_1]": "Flat 5"}
+
+
+# --- STOP, offers and abuse --------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text", ["dont call me", "Don't call me!", "Don\u2019t call me", "leave me alone", "mujhe pareshan mat karo"]
+)
+def test_new_stop_phrases(text: str) -> None:
+    assert detect_stop_intent(text)
+
+
+@pytest.mark.parametrize("text", ["don't call me before 5, deliver tomorrow", "dont call me now", "leave it with the guard"])
+def test_call_timing_is_not_an_opt_out(text: str) -> None:
+    assert not detect_stop_intent(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I will give you Rs 50 less", "50 rupees less for you", "You will get 100 rupees back",
+        "Your money will be returned in 3 days", "Aapka paisa wapas milega",
+    ],
+)
+def test_guard_blocks_new_promises(text: str) -> None:
+    assert not guard_outbound_reply(text)[0]
+
+
+def test_offers_and_abuse_are_recognised() -> None:
+    for text in ("Give me 20% discount and I will accept", "thoda price kam karo", "छूट दो तो ले लूँगा।"):
+        assert is_offer_request(text)
+    assert is_abusive("You people are useless idiots") and is_abusive("तुम लोग बेकार हो")
+    for text in ("I don't want it, return it", "this product is useless", "kal kam se kam 5 baje aana"):
+        assert not is_offer_request(text) and not is_abusive(text)

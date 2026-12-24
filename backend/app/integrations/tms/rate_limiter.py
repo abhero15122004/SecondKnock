@@ -1,6 +1,7 @@
-"""Async sliding-window rate limiter shared by all TMS callers in this process."""
+"""Async sliding-window rate limiters, one per TMS API key, shared by all callers in this process."""
 
 import asyncio
+import hashlib
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -11,6 +12,7 @@ from functools import lru_cache
 WINDOW_SECONDS = 60.0
 DEFAULT_REQUESTS_PER_MINUTE = 28
 MAX_REQUESTS_PER_MINUTE = 29  # the TMS allows 30 per key; stay below it
+MAX_TRACKED_KEYS = 1024  # least recently used keys are forgotten first
 MAX_PAUSE_SECONDS = 120.0  # the TMS limit is per minute, so longer pauses are not useful
 
 
@@ -68,12 +70,23 @@ class RateLimiter:
             await self._sleep(wait)
 
     def notify_rate_limited(self, retry_after_seconds: float) -> None:
-        """Pause every caller after a 429. Never shortens a pause already in effect."""
+        """Pause every caller of this limiter after a 429. Never shortens a pause already in effect."""
         pause = min(max(0.0, retry_after_seconds), MAX_PAUSE_SECONDS)
         self._paused_until = max(self._paused_until, self._clock() + pause)
 
 
-@lru_cache(maxsize=None)
-def get_shared_rate_limiter(requests_per_minute: int = DEFAULT_REQUESTS_PER_MINUTE) -> RateLimiter:
-    """Return the process-wide limiter for this rate."""
+def api_key_id(api_key: str) -> str:
+    """Return a short hash that identifies a key without revealing it."""
+    return hashlib.sha256(api_key.strip().encode()).hexdigest()[:12]
+
+
+@lru_cache(maxsize=MAX_TRACKED_KEYS)
+def _limiter_for_id(key_id: str, requests_per_minute: int) -> RateLimiter:
     return RateLimiter(requests_per_minute)
+
+
+def get_shared_rate_limiter(
+    api_key: str = "", requests_per_minute: int = DEFAULT_REQUESTS_PER_MINUTE
+) -> RateLimiter:
+    """Return the process-wide limiter for this API key. Only a hash of the key is kept."""
+    return _limiter_for_id(api_key_id(api_key), requests_per_minute)

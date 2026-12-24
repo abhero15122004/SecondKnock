@@ -97,6 +97,7 @@ All settings are in `.env`, which Git ignores. Never commit it.
 | `TMS_AUTH_HEADER_NAME`, `TMS_AUTH_SCHEME` | `Authorization`, `Bearer` | How the key is sent |
 | `TMS_TIMEOUT_SECONDS`, `TMS_MAX_RETRIES` | `15.0`, `3` | Waiting and retries |
 | `TMS_RATE_LIMIT_PER_MINUTE` | `28` | The TMS allows 30 per key. Higher values are lowered to 29 |
+| `ENABLE_AUTO_POLL`, `AUTO_POLL_INTERVAL_SECONDS` | `false`, `300` | Checks the TMS for new failed deliveries and messages those customers first, 09:00–21:00 IST |
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | empty | Both are needed for the agent to answer |
 | `COST_PER_AGENT_REPLY_INR`, `COST_PER_VOICE_CALL_INR` | `0.5`, `3.0` | **Assumed** prices behind the dashboard's cost estimate |
 | `VITE_API_BASE_URL` | `http://localhost:8000` | API address used by the browser |
@@ -161,7 +162,7 @@ The smoke test needs the API, MongoDB and Redis running, plus TMS and OpenAI key
 
 ## Known limitations
 
-- **Messaging and voice are simulated.** Customers write in the web chat. Reminders and voice calls are only logged and marked `dry_run`. Customer phone numbers are not stored, so a real channel needs them from the TMS.
+- **Messaging and voice are simulated.** Customers write in the web chat. Reminders appear in the web chat and voice calls are only logged; both are marked `dry_run`. Customer phone numbers are not stored, so a real channel needs them from the TMS.
 - **Run one API worker.** Conversation locks and the TMS rate limiter live in one process. More workers could overwrite chats and exceed the TMS limit. The planned fix is a Redis lock per conversation and a shared rate limiter.
 - **Demo-level access control.** There is one shared API key, visible in the browser, and callers choose their own brand. The `?token=` in chat links is passed on but not checked, so anyone with an AWB can open that chat. Real use needs user logins and signed links.
 - **The first message is not automatic.** It is sent when a chat is opened, at any hour. Syncing new NDRs is a button, not a schedule.

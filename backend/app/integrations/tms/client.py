@@ -202,14 +202,14 @@ class TMSClient:
         self.connect_timeout_seconds = connect_timeout_seconds
         self.max_retries = max_retries
         self.rate_limit_per_minute = rate_limit_per_minute
-        self.rate_limiter = rate_limiter or RateLimiter(rate_limit_per_minute)
+        self._rate_limiter = rate_limiter
         self.retry_base_delay = retry_base_delay
         self._transport = transport
         self._client: Optional[httpx.AsyncClient] = None
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "TMSClient":
-        """Construct a TMSClient that shares one rate limiter with all others in this process."""
+        """Construct a TMSClient from the application settings."""
         return cls(
             base_url=settings.tms_base_url,
             api_key=settings.tms_api_key,
@@ -218,8 +218,16 @@ class TMSClient:
             timeout_seconds=settings.tms_timeout_seconds,
             max_retries=settings.tms_max_retries,
             rate_limit_per_minute=settings.tms_rate_limit_per_minute,
-            rate_limiter=get_shared_rate_limiter(settings.tms_rate_limit_per_minute),
         )
+
+    def _limiter_for(self, api_key: str) -> RateLimiter:
+        """Return the key's own limiter, shared by all clients. A limiter passed in covers every key."""
+        return self._rate_limiter or get_shared_rate_limiter(api_key, self.rate_limit_per_minute)
+
+    @property
+    def rate_limiter(self) -> RateLimiter:
+        """The limiter of the configured key."""
+        return self._limiter_for(self.api_key)
 
     @property
     def is_configured(self) -> bool:
@@ -349,8 +357,9 @@ class TMSClient:
 
         # Without an idempotency key, a write that failed midway might run twice if repeated.
         repeatable = method.upper() == "GET" or bool(idempotency_key)
+        limiter = self._limiter_for(self.api_key if api_key is None else api_key)
         return await retry_async(
-            lambda: self._send(method, path, params, json_body, req_headers),
+            lambda: self._send(method, path, params, json_body, req_headers, limiter),
             retry_on=RETRYABLE_ERRORS if repeatable else (TMSRateLimitError,),
             max_retries=self.max_retries,
             base_delay=self.retry_base_delay,
@@ -363,10 +372,11 @@ class TMSClient:
         params: Optional[Dict[str, Any]],
         json_body: Optional[Dict[str, Any]],
         req_headers: Dict[str, str],
+        limiter: RateLimiter,
     ) -> Any:
         """Make one attempt. Each attempt, retries included, uses a rate-limit slot."""
         client = await self.get_client()
-        await self.rate_limiter.acquire()
+        await limiter.acquire()
 
         logger.info("TMS request: %s %s", method.upper(), path)
         try:
@@ -387,7 +397,7 @@ class TMSClient:
         if response.status_code == 429:
             retry_after = parse_retry_after(response.headers.get("Retry-After"))
             if retry_after is not None:
-                self.rate_limiter.notify_rate_limited(retry_after)
+                limiter.notify_rate_limited(retry_after)
         return self._parse_response(response)
 
     # --- Reads ---------------------------------------------------------------

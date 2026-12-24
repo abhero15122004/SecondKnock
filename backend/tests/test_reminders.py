@@ -13,16 +13,17 @@ from unittest.mock import AsyncMock
 import pytest
 from pymongo.errors import DuplicateKeyError
 
+from app import main
 from app.agent.safety import IST, guard_outbound_reply
 from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.database.models.conversation import ReminderDocument
-from app.integrations.tms.client import TMSClient
+from app.integrations.tms.client import TMSClient, TMSNotFoundError, TMSServerError
 from app.services import chat
 from app.services.operations import save_event
 from app.services.opt_outs import customer_key, record_opt_out
 from app.services.timeline import get_timeline, record_stage
-from app.workers import reminders, voice_fallback
+from app.workers import poller, reminders, voice_fallback
 from app.workers.celery_app import celery_app
 from app.workers.reminders import (
     REMINDER_TEXTS,
@@ -33,7 +34,7 @@ from app.workers.reminders import (
     send_reminder,
 )
 from app.workers.voice_fallback import run_voice_fallback
-from tests.test_day4_api import Database
+from tests.test_day4_api import Database, fake_llm
 
 
 class FakeCollection:
@@ -463,3 +464,232 @@ def test_phone_formats_share_one_key(phone) -> None:
 @pytest.mark.parametrize("phone", [None, "", "98XXXXXX10", "********10", "12345", "not a phone"])
 def test_masked_or_incomplete_phones_have_no_key(phone) -> None:
     assert customer_key(phone) is None
+
+
+# --- Reminder in the chat, silent customers ----------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("stored", "shown"), [("hi", "hi"), ("ta", "ta"), (None, "en")])
+async def test_reminder_appears_in_the_chat(stored, shown) -> None:
+    h = Harness(language=stored)
+    await h.schedule()
+    await asyncio.gather(h.remind(), h.remind())
+    [message] = h.db["messages"].docs
+    assert (message["role"], message["content"], message["language"]) == ("assistant", REMINDER_TEXTS[shown], shown)
+    assert (message["conversation_id"], message["awb"]) == ("C1", "A1") and message["created_at"].tzinfo
+    [entry] = await get_timeline(h.db, "A1")
+    assert entry["stage"] == "contacted" and entry["metadata"]["channel"] == "reminder"
+
+
+@pytest.mark.asyncio
+async def test_reminder_is_visible_in_history(customer_db) -> None:
+    db = customer_db
+    await chat.start_outreach(db, AsyncMock(spec=TMSClient), "A1")
+    await schedule_reminder(db, "conv-A1", "A1", enqueue=AsyncMock())
+    before = copy.deepcopy(db["agent_states"].docs)
+    await send_reminder(db, "conv-A1", enqueue_voice=AsyncMock())
+    messages = (await chat.get_history(db, "A1"))["messages"]
+    assert [m["role"] for m in messages] == ["agent", "agent"]
+    assert messages[-1]["content"] == REMINDER_TEXTS["en"]
+    assert db["agent_states"].docs == before  # the agent still sees its own last question
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_shown_when_the_reminder_is_not_sent() -> None:
+    replied = Harness()
+    await replied.schedule()
+    replied.reply()
+    await replied.remind()
+    assert [m["role"] for m in replied.db["messages"].docs] == ["customer"]
+
+
+@pytest.mark.asyncio
+async def test_broker_failure_after_the_reminder_keeps_chat_and_timeline() -> None:
+    h = Harness()
+    await h.schedule()
+    with pytest.raises(ConnectionError):
+        await send_reminder(h.db, "C1", send=h.send, enqueue_voice=AsyncMock(side_effect=ConnectionError))
+    assert len(h.db["messages"].docs) == len(await get_timeline(h.db, "A1")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_fails", [False, True])
+async def test_silent_customer_goes_to_a_person(call_fails) -> None:
+    h = Harness()
+    h.db["shipments"].docs.append({"awb": "A1", "status": "pending", "opted_out": False})
+    h.db["shipments"]._matches = lambda doc, query: doc["awb"] == query["awb"]  # this fake has no $ne
+    await h.schedule()
+    await h.remind()
+    assert h.conversation["status"] == "open"  # still time to answer
+    call = AsyncMock(side_effect=TimeoutError if call_fails else None)
+    assert await run_voice_fallback(h.db, "C1", place_call=call) == ("failed" if call_fails else "called")
+    [conversation] = h.db["conversations"].docs
+    assert (conversation["status"], conversation["needs_human"]) == ("escalated", True)
+    assert conversation["escalated_at"].tzinfo and not conversation["human_takeover"]
+    assert h.db["shipments"].docs[0]["status"] == "escalated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [*(change for change, _ in BLOCKS), None])
+async def test_answered_or_blocked_conversation_is_not_escalated(change) -> None:
+    h = Harness()
+    await h.schedule()
+    await h.remind()
+    if change:
+        h.conversation.update(change)
+    else:
+        h.reply()
+    before = copy.deepcopy(h.conversation)
+    await h.voice()
+    assert h.db["conversations"].docs[0] == {**before} and "needs_human" not in before
+
+
+@pytest.mark.asyncio
+async def test_late_answer_returns_to_the_agent(customer_db) -> None:
+    db, tms = customer_db, AsyncMock(spec=TMSClient)
+    await chat.start_outreach(db, tms, "A1")
+    await schedule_reminder(db, "conv-A1", "A1", enqueue=AsyncMock())
+    await send_reminder(db, "conv-A1", enqueue_voice=AsyncMock())
+    await run_voice_fallback(db, "conv-A1")
+    shipment = next(s for s in db["shipments"].docs if s["awb"] == "A1")
+    assert db["conversations"].docs[0]["needs_human"] and shipment["status"] == "escalated"
+
+    await chat.accept_customer_message(db, "A1", "hello")
+    result = await chat.run_agent_turn(db, tms, "A1", llm=fake_llm, enqueue_reminder=AsyncMock())
+    assert result["messages"][-1]["role"] == "assistant"
+    conversation = db["conversations"].docs[0]
+    assert (conversation["status"], conversation["needs_human"]) == ("open", False)
+    assert shipment["status"] == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_operator_takes_a_silent_customer_off_the_queue(customer_db) -> None:
+    db = customer_db
+    await chat.start_outreach(db, AsyncMock(spec=TMSClient), "A1")
+    assert await reminders.escalate_silent_customer(db, "conv-A1")
+    assert not await reminders.escalate_silent_customer(db, "conv-A1")
+    await chat.set_takeover(db, "A1", True)
+    assert db["conversations"].docs[0]["needs_human"] is False
+
+
+# --- Polling and first contact -----------------------------------------------
+
+DAY, NIGHT = (datetime(2026, 12, 22, hour, tzinfo=IST).astimezone(timezone.utc) for hour in (14, 23))
+
+
+@pytest.fixture
+def poll(monkeypatch):
+    """Run the poller on an empty database. `poll.pages` holds the NDR pages of the TMS."""
+    published = []
+    monkeypatch.setattr(celery_app, "send_task", lambda name, **options: published.append(name))
+    tms = AsyncMock(spec=TMSClient)
+    harness = SimpleNamespace(db=Database(), tms=tms, pages=[[_event("A1", PHONE)]], published=published)
+
+    async def fetch(status, page, per_page):
+        return {"data": harness.pages[page - 1], "next_page": page + 1 if page < len(harness.pages) else None}
+
+    async def run(now=DAY):
+        return await poller.run_poll_and_outreach(harness.db, tms, now=now)
+
+    tms.fetch_ndr_events.side_effect = fetch
+    harness.run = run
+    harness.contacted = lambda: [m["awb"] for m in harness.db["messages"].docs if m["role"] == "assistant"]
+    return harness
+
+
+@pytest.mark.asyncio
+async def test_new_ndr_is_contacted_once(poll) -> None:
+    first = await poll.run()
+    assert first["created"] == 1 and first["outreach"] == {"sent": 1, "skipped": 0, "failed": 0}
+    assert (await poll.run())["outreach"]["sent"] == 0
+    poll.pages[0].append(_event("B1", "9123456789"))
+    assert (await poll.run())["outreach"]["sent"] == 1
+    assert poll.contacted() == ["A1", "B1"]
+    assert poll.published == [reminders.REMINDER_TASK] * 2
+
+
+@pytest.mark.asyncio
+async def test_poller_leaves_known_shipments_and_opted_out_customers_alone(poll) -> None:
+    await save_event(poll.db, _event("OLD", "9000000001"))  # imported by hand earlier
+    await record_opt_out(poll.db, customer_key(PHONE), "X")
+    poll.pages[0].append(_event("OLD", "9000000001"))
+    assert (await poll.run())["outreach"] == {"sent": 0, "skipped": 1, "failed": 0}
+    assert poll.contacted() == []
+
+
+@pytest.mark.asyncio
+async def test_customers_found_at_night_are_contacted_in_the_day(poll) -> None:
+    assert (await poll.run(NIGHT))["created"] == 1 and poll.contacted() == []
+    assert (await poll.run(DAY))["outreach"]["sent"] == 1
+
+
+@pytest.mark.asyncio
+async def test_large_backlog_is_spread_over_runs(poll, monkeypatch) -> None:
+    monkeypatch.setattr(poller, "PAGES_PER_RUN", 2)
+    monkeypatch.setattr(poller, "OUTREACH_PER_RUN", 2)
+    poll.pages = [[_event(f"S{n}", f"90000000{n:02}")] for n in range(3)]
+    assert [(await poll.run())["outreach"]["sent"] for _ in range(3)] == [2, 1, 0]
+    assert sorted(poll.contacted()) == ["S0", "S1", "S2"]
+    assert [call.kwargs["page"] for call in poll.tms.fetch_ndr_events.await_args_list] == [1, 2, 3, 1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "next_page"), [(TMSServerError("down"), 3), (TMSNotFoundError("x"), None)])
+async def test_tms_failure_does_not_stop_waiting_outreach(poll, error, next_page) -> None:
+    await poll.run(NIGHT)
+    poll.db["poll_state"].docs[0]["next_page"] = 3
+    poll.tms.fetch_ndr_events.side_effect = error
+    result = await poll.run(DAY)
+    assert result["error"] == type(error).__name__ and result["outreach"]["sent"] == 1
+    assert poll.db["poll_state"].docs[0]["next_page"] == next_page
+
+
+@pytest.mark.asyncio
+async def test_one_failed_outreach_does_not_stop_the_others(poll, monkeypatch) -> None:
+    async def flaky(database, tms_client, awb):
+        if awb == "A1":
+            raise ValueError("9876543210")
+        return await chat.start_outreach(database, tms_client, awb)
+
+    monkeypatch.setattr(poller, "start_outreach", flaky)
+    poll.pages[0].append(_event("B1", "9123456789"))
+    assert (await poll.run())["outreach"] == {"sent": 1, "skipped": 0, "failed": 1}
+
+
+@pytest.mark.asyncio
+async def test_polling_continues_after_an_error(monkeypatch, caplog) -> None:
+    runs = AsyncMock(side_effect=[ValueError("9876543210"), {"created": 0, "outreach": {"sent": 0}}, asyncio.CancelledError])
+    monkeypatch.setattr(poller, "run_poll_and_outreach", runs)
+    with pytest.raises(asyncio.CancelledError):
+        await poller.poll_forever(None, None, 0)
+    assert runs.await_count == 3 and "ValueError" in caplog.text and "9876543210" not in caplog.text
+
+
+def test_poll_task_is_registered_but_off_by_default() -> None:
+    assert poller.poll_and_outreach_task.name in celery_app.tasks
+    assert type(get_settings()).model_fields["enable_auto_poll"].default is False
+    assert not celery_app.conf.beat_schedule
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("enabled", "key", "runs"), [(True, "k", True), (False, "k", False), (True, "", False)])
+async def test_api_polls_only_when_enabled_and_configured(monkeypatch, enabled, key, runs) -> None:
+    started, client = asyncio.Event(), AsyncMock(spec=TMSClient)
+    client.is_configured, client.api_key = True, key
+
+    async def polling(*_):
+        started.set()
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(main, "get_settings", lambda: get_settings().model_copy(update={"enable_auto_poll": enabled}))
+    monkeypatch.setattr(main, "get_tms_client", lambda: client)
+    monkeypatch.setattr(main, "poll_forever", polling)
+    monkeypatch.setattr(main, "recover_after_restart", AsyncMock())
+    monkeypatch.setattr(main.mongo_manager, "connect", AsyncMock(return_value=True))
+    monkeypatch.setattr(main.mongo_manager, "disconnect", AsyncMock())
+    monkeypatch.setattr(main.mongo_manager, "_database", Database())
+    async with asyncio.timeout(5):
+        async with main.lifespan(main.app):
+            await asyncio.sleep(0.05)
+            assert started.is_set() is runs

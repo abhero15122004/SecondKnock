@@ -18,7 +18,7 @@ celery_app = Celery(
     "ndr_rescue",
     broker=settings.celery_broker_url,
     backend=settings.celery_result_backend,
-    include=["app.workers.reminders", "app.workers.voice_fallback"],
+    include=["app.workers.reminders", "app.workers.voice_fallback", "app.workers.poller"],
 )
 celery_app.conf.update(
     task_serializer="json",

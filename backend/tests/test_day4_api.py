@@ -150,6 +150,7 @@ async def test_unknown_reason_code_works_from_sync_to_resolution(api, db, tms) -
     }
     assert (await api.post("/api/ops/sync-ndr")).json()["created"] == 1
     await send(api, "tomorrow evening")
+    await send(api, "yes")
     detail = (await api.get("/api/shipments/A1")).json()
     assert detail["data"]["reason_code"] == "BRAND_NEW_REASON" and detail["data"]["status"] == "resolved"
     assert (await api.get("/api/metrics")).json()["ndr_reasons"] == [{"name": "BRAND_NEW_REASON", "value": 1}]
@@ -167,9 +168,10 @@ async def test_new_reply_cancels_the_waiting_reminder(api, db) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("text", "write"), [("STOP", "opt_out"), ("evening", "schedule_reattempt")])
+@pytest.mark.parametrize(("text", "write"), [("STOP", "opt_out"), ("yes", "schedule_reattempt")])
 async def test_stop_and_resolution_leave_no_reminder(api, db, tms, queue, text, write) -> None:
-    await send(api, "please come tomorrow")
+    await send(api, "tomorrow evening")
+    getattr(tms, write).assert_not_awaited()
     await send(api, text)
     getattr(tms, write).assert_awaited_once()
     assert db["reminders"].docs[0]["status"] == "cancelled"
@@ -222,11 +224,12 @@ async def test_shipment_search_and_filters(api, db, params, expected) -> None:
 async def test_detail_shows_the_whole_story(api, db) -> None:
     seed(db, "A1")
     await send(api, "tomorrow evening")
+    await send(api, "yes")
     detail = (await api.get("/api/shipments/A1")).json()
     assert detail["extracted"]["entities"]["date"] == "2026-12-23"
     assert detail["extracted"]["outcome"] == {"action": "reattempt", "success": True, "detail": "confirmed"}
     assert [entry["stage"] for entry in detail["timeline"]] == [
-        "contacted", "extracted", "op_attempted", "verified", "closed",
+        "contacted", "extracted", "extracted", "op_attempted", "verified", "closed",
     ]
     assert [op["status"] for op in detail["tms_operations"]] == ["SUCCEEDED"]
     assert (await api.get("/api/shipments/MISSING")).status_code == 404
@@ -237,6 +240,8 @@ async def test_metrics_follow_a_resolved_chat(api, db) -> None:
     seed(db, "A1")
     seed(db, "A2")
     await send(api, "tomorrow evening")
+    assert (await api.get("/api/metrics")).json()["rescued_count"] == 0  # not confirmed yet
+    await send(api, "yes")
     metrics = (await api.get("/api/metrics")).json()
     assert (metrics["total_ndrs"], metrics["contacted_count"], metrics["resolved_count"]) == (2, 1, 1)
     assert metrics["rescued_pct"] == 50.0 and metrics["estimated_cost_inr"] > 0
@@ -250,6 +255,7 @@ async def test_brand_config_changes_what_the_agent_may_do(api, db, tms) -> None:
     updated = await api.put("/api/brands/ACME/config", headers=ACME, json={"allowed_actions": ["rto"]})
     assert updated.json()["allowed_actions"] == ["rto"]
     await send(api, "tomorrow evening")
+    await send(api, "yes")
     tms.schedule_reattempt.assert_not_awaited()
 
 
@@ -352,8 +358,9 @@ async def test_answer_to_the_opening_message(api, db, published) -> None:
     await api.post("/api/chat/A1/start")
     with patch.object(chat_service, "run_agent_turn", partial(chat_service.run_agent_turn, llm=llm)):
         await send(api, "tomorrow evening")
+        await send(api, "yes")
     assert "address was incomplete" in seen[0][1][1]  # the agent knows what it asked
-    assert [m["role"] for m in db["messages"].docs] == ["assistant", "customer", "assistant"]
+    assert [m["role"] for m in db["messages"].docs] == ["assistant", "customer"] * 2 + ["assistant"]
     assert db["reminders"].docs[0]["status"] == "cancelled"
     assert [entry["stage"] for entry in db["shipment_timeline"].docs].count("contacted") == 1
 

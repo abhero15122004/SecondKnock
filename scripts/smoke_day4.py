@@ -5,7 +5,7 @@ Start the API first (one worker), then run from the repository root:
     backend\\.venv\\Scripts\\python.exe scripts\\smoke_day4.py
 
 It creates its own test shipments with POST /v1/sandbox/ndr and changes only those.
-OpenAI usage is about 16 short calls. No keys are printed.
+OpenAI usage is about 16 short calls: the read-back and the customer's yes need no extraction. No keys are printed.
 """
 
 import asyncio
@@ -34,6 +34,7 @@ from app.integrations.tms.client import TMSClient  # noqa: E402
 SANDBOX_HOST = "d2fx6o52qv8n2b.cloudfront.net"
 TURN_TIMEOUT_SECONDS = 180
 
+YES = {"en": "Yes, correct", "hi": "हाँ, सही है", "hinglish": "Haan sahi hai", "ta": "ஆம், சரி"}
 # (first message without a time slot, second message with one), for tomorrow and the day after.
 SCRIPTS = {
     "en": (("Please deliver it tomorrow", "Please deliver it the day after tomorrow"), "In the evening"),
@@ -122,13 +123,23 @@ async def check_language(report: Report, http, database, tms, language: str) -> 
     report.check("reminder scheduled", scheduled, "ok" if scheduled else "is Redis running?")
 
     second = await run_turn(http, awb, slot_message)
-    print(f"        reply: {second['messages'][-1]['content']}")
-    outcome = second["extracted"]["outcome"] or {}
+    read_back = second["messages"][-1]["content"]
+    print(f"        reply: {read_back}")
+    shown_date = "-".join(reversed(expected.split("-")))
+    report.check("details are read back in the right script", shown_date in read_back and in_language(read_back, language))
+    early = await database["tms_operations"].count_documents({"awb": awb})
+    report.check("nothing is written before the yes", early == 0 and not second["extracted"]["outcome"], early)
+
+    third = await run_turn(http, awb, YES[language])
+    print(f"        reply: {third['messages'][-1]['content']}")
+    outcome = third["extracted"]["outcome"] or {}
     report.check("reattempt confirmed", outcome.get("action") == "reattempt" and outcome.get("success"), outcome)
-    report.check("second reply is in the right script", in_language(second["messages"][-1]["content"], language))
+    report.check("last reply is in the right script", in_language(third["messages"][-1]["content"], language))
     reminder = await database["reminders"].find_one({"conversation_id": first["conversation_id"]})
     if reminder:
         report.check("reminder cancelled", reminder["status"] == "cancelled", reminder["status"])
+    written = await database["tms_operations"].count_documents({"awb": awb})
+    report.check("exactly one TMS write", written == 1, written)
     operation = await database["tms_operations"].find_one({"awb": awb, "operation_type": "reattempt"}) or {}
     report.check("TMS write recorded as SUCCEEDED", operation.get("status") == "SUCCEEDED", operation.get("status"))
     shipment = str(await tms.get_shipment(awb))

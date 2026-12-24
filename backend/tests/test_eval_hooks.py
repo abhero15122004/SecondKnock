@@ -109,7 +109,9 @@ async def test_start_reads_tms_and_returns_the_opening(api, db, tms) -> None:
 @pytest.mark.asyncio
 async def test_message_waits_for_the_tms_write(api, db, tms) -> None:
     conversation_id = (await start(api))["conversation_id"]
-    response = await say(api, conversation_id, "tomorrow evening")
+    await say(api, conversation_id, "tomorrow evening")
+    tms.schedule_reattempt.assert_not_awaited()  # only read back so far
+    response = await say(api, conversation_id, "yes")
     # "tomorrow" is a Sunday on Saturdays, when the agent must ask again instead.
     operations = db["tms_operations"].docs
     assert response.status_code == 200 and set(response.json()) == {"messages"}
@@ -124,11 +126,14 @@ async def test_message_waits_for_the_tms_write(api, db, tms) -> None:
 
 
 @pytest.mark.asyncio
-async def test_key_and_private_data_are_never_stored_or_logged(api, db, tms, caplog) -> None:
+async def test_key_and_private_data_are_never_stored_or_logged(api, db, tms, caplog, monkeypatch) -> None:
+    monkeypatch.setattr("app.agent.nodes.validate_reattempt_date", lambda *_: ValidationResult(is_valid=True))
     caplog.set_level(logging.DEBUG)
     tms.schedule_reattempt.side_effect = TMSTimeoutError("lost")
     conversation_id = (await start(api))["conversation_id"]
     await say(api, conversation_id, "tomorrow evening")
+    await say(api, conversation_id, "yes")
+    tms.schedule_reattempt.assert_awaited()
     stored = str([collection.docs for collection in db.values()])
     for private in (KEY, "Ravi", "9876543210", "lotus"):
         assert private not in stored and private not in caplog.text
@@ -164,7 +169,9 @@ async def test_same_request_from_another_tms_account_is_sent_again(api, tms, mon
     monkeypatch.setattr("app.agent.nodes.validate_reattempt_date", lambda *_: ValidationResult(is_valid=True))
     monkeypatch.setattr(chat_service, "run_agent_turn", partial(chat_service.run_agent_turn, llm=llm))
     for key in ("account-1", "account-1", "account-2"):
-        await say(api, (await start(api, key))["conversation_id"], "tomorrow evening")
+        conversation_id = (await start(api, key))["conversation_id"]
+        await say(api, conversation_id, "tomorrow evening")
+        await say(api, conversation_id, "yes")
     keys = [call.kwargs["api_key"] for call in tms.schedule_reattempt.await_args_list]
     assert keys == ["account-1", "account-2"]  # repeated within an account: cached
 

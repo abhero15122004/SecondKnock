@@ -60,7 +60,7 @@ def reminders(chat) -> list[str]:
 @pytest.mark.parametrize("error", [TMSNotFoundError("x"), TMSConfigurationError("x"), TMSTimeoutError("x")])
 async def test_unseen_awb_works_without_tms_details(unseen, error) -> None:
     unseen.tms.get_shipment.side_effect = error
-    result = await unseen.say("tomorrow evening", **RESCHEDULE)
+    result = await unseen.confirm()
     assert result["outcome"].success
     shipment = unseen.db["shipments"].docs[0]
     assert shipment["metadata"] == {"provisional": True, "found_in_tms": False}
@@ -93,6 +93,7 @@ async def test_unseen_awb_reads_nested_tms_shipment(unseen) -> None:
         "address": {"line1": "12 lotus villa", "city": "Chennai", "pincode": "600001"},
     }
     result = await unseen.say("tomorrow evening", **RESCHEDULE)
+    await unseen.say("yes")
     shipment = unseen.db["shipments"].docs[0]
     assert {name: shipment[name] for name in ("brand_id", "brand_name", "city", "pincode")} == {
         "brand_id": "acme-shoes", "brand_name": "Acme Shoes", "city": "Chennai", "pincode": "600001",
@@ -157,6 +158,9 @@ async def test_rapid_messages_are_answered_together(chat) -> None:
     results = await asyncio.gather(*turns)
     assert seen == ["please come\ntomorrow\nevening"]
     assert [result is None for result in results] == [False, True, True]
+    chat.tms.schedule_reattempt.assert_not_awaited()
+    await accept_customer_message(chat.db, "A1", "yes")
+    await run_agent_turn(chat.db, chat.tms, "A1", llm=llm, enqueue_reminder=chat.enqueue)
     chat.tms.schedule_reattempt.assert_awaited_once()
     assert turn_status(chat.conversation) == "idle"
 
@@ -198,8 +202,9 @@ async def test_failed_turn_is_reported_and_retried_with_next_message(chat, caplo
 
 @pytest.mark.asyncio
 async def test_message_saved_in_state_is_not_handled_twice(chat) -> None:
-    await chat.say("tomorrow evening", **RESCHEDULE)
-    chat.db["messages"].docs[0]["processed"] = False  # crash before it was marked
+    await chat.confirm()
+    [*_, answer] = [m for m in chat.db["messages"].docs if m["role"] == "customer"]
+    answer["processed"] = False  # crash before it was marked
     assert await run_agent_turn(chat.db, chat.tms, "A1", llm=AsyncMock()) is None
     chat.tms.schedule_reattempt.assert_awaited_once()
 
@@ -218,16 +223,16 @@ def test_stale_processing_is_idle() -> None:
 @pytest.mark.asyncio
 async def test_timeline_of_a_resolved_chat(unseen) -> None:
     await unseen.say("tomorrow", "reschedule", day_offset=1)
-    await unseen.say("evening", slot="evening")
+    await unseen.confirm("evening", slot="evening")
     assert stages(unseen) == [
-        "ndr_received", "contacted", "extracted", "extracted", "op_attempted", "verified", "closed",
+        "ndr_received", "contacted", "extracted", "extracted", "extracted", "op_attempted", "verified", "closed",
     ]
 
 
 @pytest.mark.asyncio
 async def test_unconfirmed_action_is_not_verified(chat) -> None:
     chat.tms.schedule_reattempt.side_effect = TMSTimeoutError("x")
-    await chat.say("tomorrow evening", **RESCHEDULE)
+    await chat.confirm()
     assert "op_attempted" in stages(chat)
     assert not {"verified", "closed"} & set(stages(chat))
 
@@ -241,10 +246,12 @@ async def test_reminder_only_when_an_answer_is_expected(chat) -> None:
 
     resolved, stopped, escalated = Chat(), Chat(), Chat()
     await resolved.say("tomorrow evening", **RESCHEDULE)
+    assert reminders(resolved) == ["scheduled"]  # we are waiting for a yes
+    await resolved.say("yes")
     await stopped.say("STOP")
     escalated.tms.schedule_reattempt.side_effect = TMSTimeoutError("x")
-    await escalated.say("tomorrow evening", **RESCHEDULE)
-    assert [reminders(c) for c in (resolved, stopped, escalated)] == [[], [], []]
+    await escalated.confirm()
+    assert [reminders(c) for c in (resolved, stopped, escalated)] == [["cancelled"], [], ["cancelled"]]
     assert stopped.db["shipments"].docs[0]["opted_out"]
 
 

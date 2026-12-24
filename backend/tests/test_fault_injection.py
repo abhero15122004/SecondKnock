@@ -195,11 +195,11 @@ async def test_duplicate_ndr_event_is_stored_once(db) -> None:
 @pytest.mark.asyncio
 async def test_duplicate_messages_and_turns_book_once(db, tms) -> None:
     when = datetime.fromisoformat("2026-12-22T14:00:00+05:30")
-    for _ in range(2):
-        await chat.accept_customer_message(db, "A1", "tomorrow evening", timestamp=when)
+    for text in ("tomorrow evening", "tomorrow evening", "yes", "yes"):
+        await chat.accept_customer_message(db, "A1", text, timestamp=when)
         await asyncio.gather(turn(db, tms), turn(db, tms))
     tms.schedule_reattempt.assert_awaited_once()
-    assert [m["role"] for m in db["messages"].docs] == ["customer", "assistant"] * 2
+    assert [m["role"] for m in db["messages"].docs] == ["customer", "assistant"] * 4
 
 
 # --- Restart -----------------------------------------------------------------

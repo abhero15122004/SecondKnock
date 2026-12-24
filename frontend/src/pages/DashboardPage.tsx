@@ -1,6 +1,9 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import {
   CheckCircle2,
+  Clock,
+  Download,
+  HandCoins,
   IndianRupee,
   LifeBuoy,
   PackageX,
@@ -12,8 +15,10 @@ import { CountBarChart, LanguagePieChart } from "../components/MetricCharts";
 import { ShipmentTable } from "../components/ShipmentTable";
 import { Banner, buttonClass, Card, inputClass, Loading, primaryButtonClass } from "../components/ui";
 import { fetchMetrics, getErrorMessage, syncNdrEvents, type SyncResult } from "../lib/api";
-import { formatInr } from "../lib/format";
+import { formatClock, formatInr, formatMinutes } from "../lib/format";
 import { useApi } from "../lib/useApi";
+
+const REFRESH_MS = 10_000;
 
 export function DashboardPage() {
   const [brandInput, setBrandInput] = useState("");
@@ -22,7 +27,17 @@ export function DashboardPage() {
   const [syncing, setSyncing] = useState(false);
   const [syncResult, setSyncResult] = useState<SyncResult | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
-  const metrics = useApi(`metrics:${brandId}:${version}`, () => fetchMetrics(brandId));
+  const metrics = useApi(`metrics:${brandId}`, () => fetchMetrics(brandId), () => REFRESH_MS);
+  const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
+  useEffect(() => {
+    if (metrics.data) setUpdatedAt(new Date());
+  }, [metrics.data]);
+
+  /** Reload the numbers and the table now. */
+  const refreshAll = () => {
+    void metrics.refresh();
+    setVersion((old) => old + 1);
+  };
 
   const applyBrand = (event: FormEvent) => {
     event.preventDefault();
@@ -39,7 +54,7 @@ export function DashboardPage() {
       setSyncError(getErrorMessage(error));
     } finally {
       setSyncing(false);
-      setVersion((old) => old + 1); // pages saved before a failure should show too
+      refreshAll(); // pages saved before a failure should show too
     }
   };
 
@@ -62,10 +77,22 @@ export function DashboardPage() {
             Apply
           </button>
         </form>
-        <button type="button" className={primaryButtonClass} disabled={syncing} onClick={() => void sync()}>
-          <RefreshCw className={`h-4 w-4 ${syncing ? "animate-spin" : ""}`} />
-          {syncing ? "Syncing..." : "Sync TMS NDRs"}
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <LiveStatus failed={Boolean(metrics.error)} updatedAt={updatedAt} />
+          <button
+            type="button"
+            className={buttonClass}
+            aria-label="Refresh now"
+            title="Refresh now"
+            onClick={refreshAll}
+          >
+            <RefreshCw className="h-4 w-4" />
+          </button>
+          <button type="button" className={primaryButtonClass} disabled={syncing} onClick={() => void sync()}>
+            <Download className={`h-4 w-4 ${syncing ? "animate-pulse" : ""}`} />
+            {syncing ? "Syncing..." : "Sync TMS NDRs"}
+          </button>
+        </div>
       </div>
 
       {syncError && <Banner tone="error">{syncError}</Banner>}
@@ -91,22 +118,34 @@ export function DashboardPage() {
       {!data && !metrics.error && <Loading label="Loading metrics..." />}
       {data && (
         <>
-          <div className="grid grid-cols-2 gap-4 lg:grid-cols-3 2xl:grid-cols-6">
+          <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
             <Kpi icon={<PackageX />} label="NDR volume" value={data.total_ndrs} detail="Shipments with a failed delivery" />
             <Kpi icon={<PhoneCall />} label="Contact rate" value={share(data.contacted_count)} detail={`${data.contacted_count} contacted`} />
             <Kpi
               icon={<CheckCircle2 />}
               label="Resolution rate"
               value={share(data.resolved_count)}
+              detail={`${data.resolved_count} resolved`}
+            />
+            <Kpi
+              icon={<Clock />}
+              label="Median time to resolve"
+              value={formatMinutes(data.median_resolution_minutes)}
               detail={
                 data.avg_resolution_minutes === null
-                  ? `${data.resolved_count} resolved`
-                  : `${data.resolved_count} resolved, ${Math.round(data.avg_resolution_minutes)} min average`
+                  ? "Nothing resolved yet"
+                  : `Average ${formatMinutes(data.avg_resolution_minutes)}`
               }
             />
             <Kpi icon={<LifeBuoy />} label="Rescued" value={`${data.rescued_pct}%`} detail={`${data.rescued_count} confirmed by the TMS, returns excluded`} />
             <Kpi icon={<UserRound />} label="Escalations" value={data.escalations} detail="Handed to a person" />
             <Kpi icon={<IndianRupee />} label="Estimated cost" value={formatInr(data.estimated_cost_inr)} detail="From assumed unit rates" />
+            <Kpi
+              icon={<HandCoins />}
+              label="Cost / rescue"
+              value={formatInr(data.cost_per_rescue_inr)}
+              detail={data.rescued_count ? "Estimated cost ÷ rescued" : "No rescues yet"}
+            />
           </div>
 
           <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
@@ -126,9 +165,27 @@ export function DashboardPage() {
       <ShipmentTable
         brandId={brandId}
         version={version}
+        pollMs={REFRESH_MS}
         reasons={data?.ndr_reasons.map((reason) => reason.name).filter((name) => name !== "unknown")}
       />
     </div>
+  );
+}
+
+function LiveStatus({ failed, updatedAt }: { failed: boolean; updatedAt: Date | null }) {
+  return (
+    <span
+      className="inline-flex items-center gap-2 text-xs text-slate-500"
+      title={`Refreshes every ${REFRESH_MS / 1000} seconds`}
+    >
+      <span
+        className={`h-2 w-2 rounded-full ${failed ? "bg-amber-500" : "bg-emerald-500 motion-safe:animate-pulse"}`}
+      />
+      <span className={`font-medium ${failed ? "text-amber-700" : "text-emerald-700"}`}>
+        {failed ? "Reconnecting" : "Live"}
+      </span>
+      {updatedAt && <span className="tabular-nums">Updated {formatClock(updatedAt)}</span>}
+    </span>
   );
 }
 

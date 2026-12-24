@@ -57,8 +57,20 @@ export const formatDateTime = (value?: string | null) =>
   format(value, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" });
 export const formatTime = (value?: string | null) =>
   format(value, { hour: "numeric", minute: "2-digit" });
+export const formatClock = (value: Date) =>
+  format(value.toISOString(), { hour: "numeric", minute: "2-digit", second: "2-digit" });
 export const formatDay = (value?: string | null) =>
   format(value, { weekday: "short", day: "numeric", month: "short" });
+
+/** 0.4 -> "<1 min", 45 -> "45 min", 125 -> "2 h 5 min" */
+export function formatMinutes(value: number | null | undefined): string {
+  if (value === null || value === undefined) return "—";
+  if (value < 1) return "<1 min";
+  const minutes = Math.round(value);
+  if (minutes < 60) return `${minutes} min`;
+  const rest = minutes % 60;
+  return `${Math.floor(minutes / 60)} h${rest ? ` ${rest} min` : ""}`;
+}
 
 export const formatInr = (value: number) =>
   new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR" }).format(value);

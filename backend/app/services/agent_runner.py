@@ -78,7 +78,7 @@ def make_save(database: AsyncDatabase, customer_key: str | None = None) -> SaveF
             # Only ever switched on here: an operator may have taken over during this turn.
             (changes if snapshot[flag] else defaults)[flag] = snapshot[flag]
         if snapshot["status"] == "escalated":
-            changes["escalated_at"] = now
+            changes |= {"escalated_at": now, "needs_human": True}
         await database["conversations"].update_one(
             {"conversation_id": conversation_id}, {"$set": changes, "$setOnInsert": defaults}, upsert=True
         )

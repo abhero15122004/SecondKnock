@@ -1,4 +1,4 @@
-"""Voice-call fallback when the single reminder gets no reply."""
+"""Voice-call fallback and handover to a person when the single reminder gets no reply."""
 
 import logging
 from collections.abc import Awaitable, Callable
@@ -10,7 +10,12 @@ from pymongo.errors import PyMongoError
 
 from app.services.timeline import TimelineStage, record_stage
 from app.workers.celery_app import celery_app, run_with_database
-from app.workers.reminders import VOICE_TASK, contact_block_reason, reminder_id
+from app.workers.reminders import (
+    VOICE_TASK,
+    contact_block_reason,
+    escalate_silent_customer,
+    reminder_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +30,10 @@ async def mock_place_call(conversation_id: str, awb: str | None) -> None:
 async def run_voice_fallback(
     database: AsyncDatabase, conversation_id: str, *, place_call: CallFn = mock_place_call
 ) -> str:
-    """Call at most once, only after a sent reminder with no reply. Returns the final status."""
+    """Call at most once, only after a sent reminder with no reply. Returns the final status.
+
+    The conversation is escalated first, so a failed call still leaves it with the ops team.
+    """
     reminders, query = database["reminders"], {"_id": reminder_id(conversation_id)}
     claimed = await reminders.update_one(
         {**query, "status": "sent", "voice_status": None},  # None also matches a missing field
@@ -42,6 +50,7 @@ async def run_voice_fallback(
 
     if reason := await contact_block_reason(database, conversation_id, reminder):
         return await finish("cancelled", **{"metadata.voice_reason": reason})
+    await escalate_silent_customer(database, conversation_id)
     awb = reminder.get("awb")
     try:
         await place_call(conversation_id, awb)

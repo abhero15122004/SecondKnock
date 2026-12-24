@@ -106,6 +106,8 @@ export interface Shipment {
 }
 
 export interface ShipmentListItem extends Shipment {
+  /** Escalated, or taken over by a person. */
+  needs_human: boolean;
   conversation: {
     conversation_id: string;
     status: string | null;
@@ -129,6 +131,7 @@ export interface ShipmentFilters {
   ndr_reason?: string;
   language?: string;
   status?: string;
+  needs_human?: boolean;
   date_from?: string;
   date_to?: string;
   limit?: number;
@@ -180,8 +183,11 @@ export interface Metrics {
   rescued_count: number;
   rescued_pct: number;
   avg_resolution_minutes: number | null;
+  median_resolution_minutes: number | null;
   escalations: number;
   estimated_cost_inr: number;
+  /** 0 when nothing was rescued yet. */
+  cost_per_rescue_inr: number;
   ndr_reasons: CountItem[];
   outcomes: CountItem[];
   languages: CountItem[];

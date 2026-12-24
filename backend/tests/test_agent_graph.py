@@ -55,7 +55,11 @@ def send(llm, text, store=None, timestamp=TUESDAY, **extra):
 
 
 def test_reschedule_records_action():
-    out = send(FakeLLM(("hinglish", "reschedule", {"day_offset": 1, "slot": "evening"})), "kal shaam ko bhejo")
+    store, llm = Store(), FakeLLM(("hinglish", "reschedule", {"day_offset": 1, "slot": "evening"}))
+    asked = send(llm, "kal shaam ko bhejo", store)
+    assert asked["outcome"] is None and asked["awaiting_confirmation"]
+    assert "23-12-2026 ko, shaam" in asked["messages"][-1]["content"]
+    out = send(llm, "haan sahi hai", store)
     assert out["outcome"].action is ActionType.REATTEMPT
     assert (out["entities"].date, out["status"]) == ("2026-12-23", "resolved")
     assert out["messages"][-1] == {"role": "assistant", "content": "Noted, thank you."}
@@ -93,10 +97,12 @@ def test_known_fields_are_kept_across_turns():
     assert first["missing_fields"] == ["city", "pincode"] and first["outcome"] is None
     assert "Ask only for: city, pincode" in llm.calls[1][0][1]
     second = send(llm, "Bengaluru 560 001", store)
-    assert second["missing_fields"] == []
-    assert second["outcome"].action is ActionType.ADDRESS_UPDATE
+    assert second["missing_fields"] == [] and second["awaiting_confirmation"]
+    assert "Flat 204, MG Road, Bengaluru, 560001" in second["messages"][-1]["content"]
     assert second["entities"].address_line1 == "Flat 204, MG Road"
     assert second["entities"].pincode == "560001"
+    assert send(llm, "Yes, correct", store)["outcome"].action is ActionType.ADDRESS_UPDATE
+    assert "MG Road" not in str(llm.calls)
 
 
 def test_llm_never_sees_pii():
@@ -117,6 +123,7 @@ def test_repeat_request_without_details_asks_again():
     llm = FakeLLM(("en", "reschedule", {"day_offset": 1, "slot": "evening"}), ("en", "reschedule", {}),
                   ("en", "reschedule", {"day_offset": 2, "slot": "evening"}), ("en", "reschedule", {"slot": "morning"}))
     send(llm, "tomorrow", store)
+    assert send(llm, "yes", store)["outcome"].action is ActionType.REATTEMPT
     assert send(llm, "change it again", store)["missing_fields"] == ["date", "slot"]
     assert send(llm, "day after tomorrow", store)["entities"].date == "2026-12-24"
     assert send(llm, "make it morning", store)["entities"].date == "2026-12-24"
@@ -156,7 +163,8 @@ def test_llm_failure_keeps_pending_question():
     assert failed["messages"][-1]["content"] == FALLBACK_REPLIES[Language.HINGLISH]
     assert failed["missing_fields"] == ["date", "slot"]
     recovered = send(llm, "kal bhejo", store)
-    assert recovered["last_error"] is None and recovered["outcome"].action is ActionType.REATTEMPT
+    assert recovered["last_error"] is None
+    assert recovered["pending_action"].action is ActionType.REATTEMPT
 
 
 @pytest.mark.parametrize(
@@ -203,7 +211,7 @@ def _address(**entities):
 def test_shipment_city_is_used_instead_of_asking():
     out = send(FakeLLM(_address(pincode="411002")), "it is 12 lotus villa, 411002",
                known_city="Pune", known_pincode="411001")
-    assert out["missing_fields"] == [] and out["outcome"].action is ActionType.ADDRESS_UPDATE
+    assert out["missing_fields"] == [] and out["pending_action"].action is ActionType.ADDRESS_UPDATE
     assert out["entities"].city == "Pune"
 
 

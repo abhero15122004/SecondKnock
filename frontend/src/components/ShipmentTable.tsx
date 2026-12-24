@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { ChevronLeft, ChevronRight, MessageCircle, Search } from "lucide-react";
+import { ChevronLeft, ChevronRight, MessageCircle, Search, UserRound } from "lucide-react";
 import { fetchShipments, getErrorMessage, type ShipmentFilters } from "../lib/api";
 import { formatDateTime, humanize, languageName, LANGUAGES } from "../lib/format";
 import { useApi } from "../lib/useApi";
-import { Banner, buttonClass, Card, Empty, inputClass, Loading, StatusBadge } from "./ui";
+import { Badge, Banner, buttonClass, Card, Empty, inputClass, Loading, StatusBadge } from "./ui";
 
 const PAGE_SIZE = 20;
 const STATUSES = ["pending", "in_progress", "resolved", "escalated", "opted_out"];
@@ -15,9 +15,11 @@ interface ShipmentTableProps {
   reasons?: string[];
   /** Change this value to reload the table. */
   version?: number;
+  /** Reload this often, in milliseconds. */
+  pollMs?: number;
 }
 
-export function ShipmentTable({ brandId, reasons, version = 0 }: ShipmentTableProps) {
+export function ShipmentTable({ brandId, reasons, version = 0, pollMs }: ShipmentTableProps) {
   const [filters, setFilters] = useState<ShipmentFilters>({});
   const [applied, setApplied] = useState<ShipmentFilters>({});
   const [page, setPage] = useState(0);
@@ -33,15 +35,65 @@ export function ShipmentTable({ brandId, reasons, version = 0 }: ShipmentTablePr
   useEffect(() => setPage(0), [brandId]);
 
   const query = { ...applied, brand_id: brandId, limit: PAGE_SIZE, skip: page * PAGE_SIZE };
-  const { data, error, loading } = useApi(JSON.stringify([query, version]), () => fetchShipments(query));
+  const poll = pollMs ? () => pollMs : undefined;
+  const { data, error, refresh } = useApi(JSON.stringify(query), () => fetchShipments(query), poll);
+  const waiting = useApi(
+    `needs-human:${brandId ?? ""}`,
+    () => fetchShipments({ brand_id: brandId, needs_human: true, limit: 1 }),
+    poll,
+  );
+
+  // Reload in place, so the table does not flash.
+  const seenVersion = useRef(version);
+  useEffect(() => {
+    if (seenVersion.current === version) return;
+    seenVersion.current = version;
+    void refresh();
+    void waiting.refresh();
+  }, [version, refresh, waiting.refresh]);
+
+  // The last row of a later page can disappear while the table is live.
+  useEffect(() => {
+    if (data && page > 0 && data.items.length === 0) setPage(0);
+  }, [data, page]);
 
   const set = (field: keyof ShipmentFilters) => (value: string) =>
     setFilters((old) => ({ ...old, [field]: value }));
   const filtered = Object.values(applied).some(Boolean);
   const total = data?.total ?? 0;
+  const onlyWaiting = Boolean(filters.needs_human);
+  const waitingCount = waiting.data?.total ?? 0;
 
   return (
-    <Card title="Shipments" subtitle={data ? `${total} found, newest first` : undefined}>
+    <Card
+      title="Shipments"
+      subtitle={data ? `${total} found, newest first` : undefined}
+      actions={
+        <button
+          type="button"
+          aria-pressed={onlyWaiting}
+          title="Escalated cases and human takeovers"
+          className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${
+            onlyWaiting
+              ? "border-amber-300 bg-amber-100 text-amber-900"
+              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+          }`}
+          onClick={() => setFilters((old) => ({ ...old, needs_human: onlyWaiting ? undefined : true }))}
+        >
+          <UserRound className="h-3.5 w-3.5" />
+          Needs human
+          {waiting.data && (
+            <span
+              className={`rounded-full px-1.5 tabular-nums ${
+                waitingCount ? "bg-amber-500 text-white" : "bg-slate-100 text-slate-500"
+              }`}
+            >
+              {waitingCount}
+            </span>
+          )}
+        </button>
+      }
+    >
       <div className="mb-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
         <label className="relative sm:col-span-2 lg:col-span-1">
           <span className="sr-only">Search AWB</span>
@@ -102,17 +154,28 @@ export function ShipmentTable({ brandId, reasons, version = 0 }: ShipmentTablePr
       </div>
 
       {error ? (
-        <Banner tone="error">{getErrorMessage(error)}</Banner>
-      ) : !data ? (
-        <Loading label="Loading shipments..." />
+        <div className="mb-4">
+          <Banner tone="error">{getErrorMessage(error)}</Banner>
+        </div>
+      ) : null}
+      {!data ? (
+        !error && <Loading label="Loading shipments..." />
       ) : !data.database_connected ? (
         <Banner tone="warn">The backend is running, but MongoDB is not connected.</Banner>
       ) : data.items.length === 0 ? (
-        <Empty title={filtered ? "No shipments match these filters" : "No shipments yet"}>
+        <Empty
+          title={
+            applied.needs_human
+              ? "No matching shipment needs a person"
+              : filtered
+                ? "No shipments match these filters"
+                : "No shipments yet"
+          }
+        >
           {filtered ? "Change or clear a filter." : "Sync NDRs from the TMS, or start a chat with any AWB."}
         </Empty>
       ) : (
-        <div className={`-mx-5 overflow-x-auto ${loading ? "opacity-60" : ""}`}>
+        <div className="-mx-5 overflow-x-auto">
           <table className="w-full min-w-[820px] text-left text-sm">
             <thead className="border-y border-slate-200 bg-slate-50 text-xs text-slate-500">
               <tr>
@@ -140,7 +203,10 @@ export function ShipmentTable({ brandId, reasons, version = 0 }: ShipmentTablePr
                   </td>
                   <td className="px-5 py-3 text-slate-700">{languageName(item.preferred_language)}</td>
                   <td className="px-5 py-3">
-                    <StatusBadge status={item.status} />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <StatusBadge status={item.status} />
+                      {item.needs_human && <Badge tone="error">Needs human</Badge>}
+                    </div>
                   </td>
                   <td className="px-5 py-3">
                     {item.conversation ? (

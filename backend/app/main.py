@@ -16,6 +16,7 @@ from app.core.logging import configure_logging
 from app.database.mongodb import mongo_manager
 from app.services.chat import recover_unanswered_conversations
 from app.services.resolution import reconcile_unknown_operations
+from app.workers.poller import poll_forever
 
 logger = logging.getLogger(__name__)
 
@@ -42,15 +43,22 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.settings = settings
     connected = await mongo_manager.connect(settings)
     # In the background, so that the API answers at once.
-    recovery = asyncio.create_task(recover_after_restart()) if connected else None
+    tasks = [asyncio.create_task(recover_after_restart())] if connected else []
+    tms_client = get_tms_client()
+    if connected and settings.enable_auto_poll:
+        if tms_client.is_configured and tms_client.api_key:
+            interval = settings.auto_poll_interval_seconds
+            tasks.append(asyncio.create_task(poll_forever(mongo_manager.database, tms_client, interval)))
+        else:
+            logger.warning("ENABLE_AUTO_POLL is on, but the TMS is not configured")
     try:
         yield
     finally:
-        if recovery:
-            recovery.cancel()
+        for task in tasks:
+            task.cancel()
             with suppress(asyncio.CancelledError):
-                await recovery
-        await get_tms_client().close()
+                await task
+        await tms_client.close()
         await mongo_manager.disconnect()
         logger.info("Stopped %s", settings.app_name)
 

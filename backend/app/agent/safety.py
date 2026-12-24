@@ -29,6 +29,8 @@ _HOUSE_RE = re.compile(
     r"(?:\s*(?:no|number|num)\b\.?)?|(?:h|d|ghar)\.?\s*(?:no|number)\b\.?)"
     rf"\s*[:#-]?\s*{_NOT_HOUSE_NO}(?:[a-z]{{1,2}}[-\s]?)?\d[\w/-]*"
     r"|\b\d+(?:st|nd|rd|th)\s+(?:floor|main|cross)\b"
+    # "B-17" alone, so that the letter never stays behind.
+    r"|(?<![\w/-])(?!rs-)[a-z]{1,2}\d{0,2}-\d{1,4}[a-z]?(?:[/-]\d{1,4})?(?![\w/-])"
     rf"|(?:(?:मकान|फ्लैट|प्लॉट)\s*(?:नंबर|नं\.?|संख्या)?|घर\s*(?:नंबर|नं\.?|संख्या)|வீட்டு\s*எண்|கதவு\s*எண்)"
     rf"\s*[:#-]?\s*{_NOT_HOUSE_NO}\d[\w/-]*",
     re.IGNORECASE,
@@ -94,6 +96,10 @@ _EXPLICIT_STOP_RE = re.compile(
     r"|(?<!bus )(?<!non-)(?<!non )(?<!don't )(?<!not )\bstop\s+(?:(?:sending|the|these|this|all|your|me|any)\s+)*"
     rf"(?:{_MSG_NOUN}|messaging|texting|spamming|calling|contacting)"
     r"|\b(?:do not|don't|dont|never)\s+(?:message|msg|text|contact|spam)\s+me\b"
+    # "Don't call me before 5" is about timing, not an opt-out.
+    r"|\b(?:do not|don't|dont|never)\s+call\s+me\b(?!\s+(?:before|after|until|till|at|on|in|now|today"
+    r"|tonight|tomorrow|when|while|during|between|if|aaj|kal|abhi)\b)"
+    r"|\bleave me alone\b|\bmujhe\s+pa?resha+n\s+(?:mat|na)\s+kar"
     r"|\b(?:remove|delete)\s+(?:me\b|my\s+number)"
     rf"|{_MSG_NOUN}\s+(?:mat|nahi|nahin|na)\s+(?:kar|bhej|chahiye)"
     rf"|{_MSG_NOUN}\s*(?:मत|नहीं\s*चाहिए|வேண்டாம்|vendaa?m|venaa?m)"
@@ -118,10 +124,12 @@ SAFE_FALLBACK_REPLY = (
     "For anything related to payments or offers, please contact the brand's support team."
 )
 _FORBIDDEN_PROMISE_RE = re.compile(
-    r"\bre-?fund|\breimburs|\bcompensat|\bcash\s?-?back|\bmoney\s?-?back|\bpais[ae]\s+(?:wapa?s|vaa?pa?s)"
+    r"\bre-?fund|\breimburs|\bcompensat|\bcash\s?-?back|\bmoney\s?-?back|\bpais[ae]\s+(?:wapa?s|vaa?pa?s|lauta)"
+    r"|\bmoney\s+(?:will|shall|can)\s+be\s+(?:returned|sent\s+back|credited)"
     r"|\bdiscount|\bcoupon|\bvoucher|\bpromo(?:\s?code)?\b|\bwaive"
     r"|(?:%|\bper\s?cent)\s*(?:ka\s+|की\s+)?(?:off\b|less\b|chh?oot)"
-    r"|(?:₹|\brs\.?|\binr)\s*\d[\d,]*\s*off\b|\b\d[\d,]*\s*(?:rs|rupees|/-)\s*off\b|\bflat\s+\d+\s*off\b"
+    r"|(?:₹|\brs\.?|\binr)\s*\d[\d,]*\s*(?:off|less|kam|back)\b"
+    r"|\b\d[\d,]*\s*(?:rs\.?|rupees?|/-)\s*(?:off|less|kam|back)\b|\bflat\s+\d+\s*off\b"
     r"|\b(?:free|muft)\s+(?:(?:of\s+cost|home|express|doorstep|same[\s-]day|next[\s-]day)\s+)?(?:re-?)?(?:delivery|shipping)"
     r"|\b(?:delivery|shipping)\s+(?:(?:is|will\s+be|hai|charges?|bilkul|absolutely|completely|totally)\s+)*(?:free|muft)\b"
     r"|\bno\s+(?:delivery|shipping)\s+(?:charge|fee|cost)"
@@ -129,6 +137,21 @@ _FORBIDDEN_PROMISE_RE = re.compile(
     r"|(?:मुफ\u093c?्त|फ\u093c?्री)\s*(?:डिलीवरी|डिलिवरी|शिपिंग)"
     r"|ரீஃபண்ட்|பணம்\s*திரும்ப|பணத்தை\s*திரும்ப|தள்ளுபடி|கூப்பன்|இலவச",
     re.IGNORECASE,
+)
+
+# --- Inbound -----------------------------------------------------------------
+
+# Asking for a lower price without a word from the list above.
+_PRICE_REQUEST_RE = re.compile(
+    r"\b(?:price|rate|amount|cost|pais[ae])\b[^.!?\n]{0,20}\b(?:kam|less|lower|reduced?)\b"
+    r"|\b(?:reduce|lower)\b[^.!?\n]{0,15}\b(?:price|rate|amount|cost)\b"
+    r"|(?:दाम|कीमत|रेट)[^।!?\n]{0,15}कम|விலை\S*\s*குறை"
+)
+# Insults aimed at us. "Useless product" is a complaint, so such words need a person next to them.
+_ABUSE_RE = re.compile(
+    r"\b(?:idiots?|stupid|morons?|bastards?|bloody|fuck\w*|bullshit|assholes?|bewak[ou]+f|chutiy\w*|harami\w*)\b"
+    r"|\bget lost\b|\bgo to hell\b|\byou(?: people| guys| all)? are useless\b"
+    r"|\bpagal ho\b|\b(?:tum|aap) log beka+r\b|(?:तुम|आप) लोग बेकार|बेवक[ूु]फ|मूर्ख|முட்டாள்|பயனற்றவர்"
 )
 
 
@@ -143,15 +166,182 @@ def _mask_long_number(match: re.Match[str]) -> str:
     return "[REDACTED_PHONE]" if _PHONE_RE.fullmatch(match.group()) else "[REDACTED_CARD]"
 
 
-def mask_pii(text: str) -> str:
-    """Redact contact, payment and street-level address details. Pincodes are kept."""
+def _mask_contacts(text: str) -> str:
     text = re.sub(r"\d", lambda m: str(int(m.group())), text)  # Devanagari/Tamil digits -> ASCII
     text = _EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     text = _UPI_RE.sub("[REDACTED_UPI]", text)
     text = _CARD_RE.sub(_mask_long_number, text)
-    text = _PHONE_RE.sub("[REDACTED_PHONE]", text)
-    text = _HOUSE_RE.sub("[REDACTED_ADDRESS]", text)
+    return _PHONE_RE.sub("[REDACTED_PHONE]", text)
+
+
+def mask_pii(text: str) -> str:
+    """Redact contact, payment and street-level address details. Pincodes are kept."""
+    text = _HOUSE_RE.sub("[REDACTED_ADDRESS]", _mask_contacts(text))
     return _STREET_RE.sub("[REDACTED_ADDRESS]", text)
+
+
+# --- Reversible address masking ----------------------------------------------
+
+ADDRESS_TOKEN_RE = re.compile(r"\[ADDRESS_\d+\]")
+_SEPARATORS_RE = re.compile(r"[\s,./#-]*")
+_UNIT_RE = re.compile(r"(?:flat|house|plot|door|apartment|apt|shop|makaan|makan)\b", re.IGNORECASE)
+
+
+def mask_pii_with_map(text: str) -> tuple[str, dict[str, str]]:
+    """Mask like mask_pii, but number the address parts in reading order: [ADDRESS_1], ...
+
+    The map holds the hidden text. Keep it in memory for the current turn only:
+    never log it, save it or send it to the LLM.
+    """
+    raw: dict[str, str] = {}
+
+    def swap(match: re.Match[str]) -> str:
+        token = f"[ADDRESS_{len(raw) + 1}]"
+        raw[token] = ADDRESS_TOKEN_RE.sub(lambda m: raw[m.group()], match.group())
+        return token
+
+    masked = _mask_contacts(text.replace("[ADDRESS_", "(ADDRESS_"))  # a typed token is not ours
+    masked = _STREET_RE.sub(swap, _HOUSE_RE.sub(swap, masked))
+
+    token_map: dict[str, str] = {}
+
+    def renumber(match: re.Match[str]) -> str:
+        token = f"[ADDRESS_{len(token_map) + 1}]"
+        token_map[token] = raw[match.group()]
+        return token
+
+    return ADDRESS_TOKEN_RE.sub(renumber, masked), token_map
+
+
+def restore_tokens(value: str | None, token_map: dict[str, str]) -> str | None:
+    """Put hidden text back. Returns None when something in the value cannot be restored."""
+    restored = ADDRESS_TOKEN_RE.sub(lambda m: token_map.get(m.group(), m.group()), value or "").strip()
+    return None if not restored or "[ADDRESS_" in restored or "[REDACTED" in restored else restored
+
+
+_PLACE = r"(?P<place>[^,\[\]]*[^,\[\]\s])"
+_NEAR_RE = re.compile(
+    rf"{_PLACE}\s+(?:ke (?:paas|pass|nazdeek|kareeb)|के (?:पास|नज़दीक|करीब)|அருகில்|அருகே|பக்கத்தில்)\s*(?=,|$)",
+    re.IGNORECASE,
+)
+# "Opposite" and "behind" say where to look, so these words stay in the landmark.
+_FACING_RE = re.compile(
+    r"(?P<place>(?:\b(?:near|opposite|opp|behind|beside|next to)\b[^,\[\]]*[^,\[\]\s])"
+    r"|(?:[^,\[\]]*[^,\[\]\s]\s+(?:ke (?:saa?mne|pee?che)|के (?:सामने|पीछे)|எதிரில்|பின்னால்)))\s*(?=,|$)",
+    re.IGNORECASE,
+)
+
+
+def _plain_place(place: str) -> str:
+    return re.sub(r"^near\s+(?=\S)", "", place.strip(), flags=re.IGNORECASE)
+
+
+def split_landmark(address: str | None, landmark: str | None) -> tuple[str | None, str | None]:
+    """Move a landmark that the LLM left in the address line ("SBI ATM ke paas") to its own field."""
+    if landmark:
+        near = _NEAR_RE.fullmatch(landmark.strip())
+        return address, _plain_place(near["place"] if near else landmark)
+    for pattern in (_NEAR_RE, _FACING_RE):
+        if address and (match := pattern.search(address)):
+            rest = f"{address[: match.start()]}{address[match.end():]}".strip(" ,")
+            return rest or None, _plain_place(match["place"])
+    return address, landmark
+
+
+def _words(text: str) -> str:
+    return f" {' '.join(re.sub(r'[^\w]+', ' ', _normalize(text)).split())} "
+
+
+def drop_copied(value: str | None, masked: str, previous: str) -> str | None:
+    """Remove the parts that the LLM copied from our previous message instead of the customer's.
+
+    Our read-back reaches the LLM with the street hidden. A copy of what is left of it must not
+    replace the full address that we already know.
+    """
+    if not value or not previous:
+        return value
+    said, ours = _words(masked), _words(previous)
+    parts = []
+    for part in re.split(r",|(\[ADDRESS_\d+\])|\[REDACTED_ADDRESS\]", value):
+        words = _words(part or "")
+        if words.strip() and (words in said or words not in ours):
+            parts.append(part.strip())
+    return ", ".join(parts) or None
+
+
+_BARE_UNIT_RE = re.compile(
+    rf"(?P<unit>{_UNIT_RE.pattern})\s*(?:no\.?|number|#)?\s*[\w/-]*\d[\w/-]*", re.IGNORECASE
+)
+
+
+def merge_unit(new: str, known: str | None) -> str:
+    """"Flat 14, not 12" corrects only the flat, so keep the rest of the known street line."""
+    parts, unit = (known or "").split(","), _BARE_UNIT_RE.fullmatch(new.strip())
+    old = _BARE_UNIT_RE.fullmatch(parts[0].strip())
+    if not unit or not old or unit["unit"].lower() != old["unit"].lower():
+        return new
+    return ",".join([new.strip(), *parts[1:]])
+
+
+def _address_runs(masked: str, token_map: dict[str, str]) -> list[tuple[int, int, set[str]]]:
+    """Group tokens separated only by commas or spaces. A second "flat ..." starts a new address."""
+    runs: list[tuple[int, int, set[str]]] = []
+    units: set[str] = set()
+    for match in ADDRESS_TOKEN_RE.finditer(masked):
+        unit = _UNIT_RE.match(token_map[match.group()])
+        name = unit.group().lower() if unit else None
+        if runs and name not in units and _SEPARATORS_RE.fullmatch(masked, runs[-1][1], match.start()):
+            start, _, tokens = runs[-1]
+            runs[-1] = (start, match.end(), tokens | {match.group()})
+        else:
+            runs.append((match.start(), match.end(), {match.group()}))
+            units = set()
+        if name:
+            units.add(name)
+    return runs
+
+
+def restore_address(
+    value: str | None,
+    masked: str,
+    token_map: dict[str, str],
+    *,
+    landmark: str | None = None,
+    city: str | None = None,
+) -> str | None:
+    """Rebuild the street line from the customer's own text.
+
+    The LLM only points at the right address. Every token next to a chosen one is included, in
+    the order the customer wrote them, so a token it dropped or moved is not lost.
+    """
+    if not value:
+        return None
+    runs, chosen = _address_runs(masked, token_map), set(ADDRESS_TOKEN_RE.findall(value))
+    spans = [(start, end) for start, end, tokens in runs if tokens & chosen]
+    if not spans and len(runs) == 1:
+        spans = [runs[0][:2]]
+
+    extra: list[str] = []  # words the LLM added that are not in the message, for example transliterated
+    for part in re.split(r",|\[(?:ADDRESS|REDACTED)_\w+\]", value):
+        part = part.strip(" .#-")
+        if len(part) < 2 or re.fullmatch(r"[\d\s-]+", part) or part.lower() == (city or "").lower():
+            continue
+        if landmark and landmark.lower() in part.lower():
+            continue
+        if match := re.search(re.escape(part), masked, re.IGNORECASE):
+            spans.append(match.span())
+        else:
+            extra.append(part)
+
+    line, last = "", 0
+    for start, end in sorted(spans):
+        if line and start < last:
+            continue
+        if line:
+            gap = masked[last:start]
+            line += gap if gap and _SEPARATORS_RE.fullmatch(gap) else ", "
+        line, last = line + masked[start:end], end
+    return restore_tokens(", ".join(part for part in (line, *extra) if part), token_map)
 
 
 def _is_stop_clause(clause: str) -> bool:
@@ -165,6 +355,17 @@ def _is_stop_clause(clause: str) -> bool:
 def detect_stop_intent(text: str) -> bool:
     """Return True when the customer asks to stop being messaged."""
     return any(_is_stop_clause(c.strip()) for c in _CLAUSE_SPLIT_RE.split(_normalize(text)))
+
+
+def is_offer_request(text: str) -> bool:
+    """Return True when the customer asks for a discount, a refund or a lower price."""
+    text = _normalize(text)
+    return bool(_FORBIDDEN_PROMISE_RE.search(text) or _PRICE_REQUEST_RE.search(text))
+
+
+def is_abusive(text: str) -> bool:
+    """Return True for clear insults. The LLM finds the less obvious ones."""
+    return bool(_ABUSE_RE.search(_normalize(text)))
 
 
 def guard_outbound_reply(text: str) -> tuple[bool, str]:

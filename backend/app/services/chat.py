@@ -258,6 +258,8 @@ async def accept_customer_message(
     await cancel_reminder(database, conversation_id, "customer_replied")
     blocked = conversation.get("opted_out") or conversation.get("human_takeover")
     changes = {"last_message_id": message_id, "turn_error": None, "updated_at": now}
+    if conversation.get("needs_human") and not blocked:
+        changes["needs_human"] = False  # no longer silent, so the agent goes on
     if not blocked:
         changes |= {"turn_status": "processing", "turn_started_at": now}
     await database["conversations"].update_one({"conversation_id": conversation_id}, {"$set": changes})
@@ -632,7 +634,7 @@ async def set_takeover(database: AsyncDatabase, awb: str, active: bool) -> dict[
         # Without the lock, so that a running turn is the agent's last.
         now = _now()
         await conversations.update_one(
-            query, {"$set": {"human_takeover": True, "escalated_at": now, "updated_at": now}}
+            query, {"$set": {"human_takeover": True, "needs_human": False, "escalated_at": now, "updated_at": now}}
         )
         await cancel_reminder(database, conversation_id, "human_takeover")
         await database["shipments"].update_one(
@@ -641,7 +643,8 @@ async def set_takeover(database: AsyncDatabase, awb: str, active: bool) -> dict[
     else:
         # With the lock, because a silent turn that is still saving would switch it back on.
         async with _lock_for(conversation_id):
-            await conversations.update_one(query, {"$set": {"human_takeover": False, "updated_at": _now()}})
+            released = {"human_takeover": False, "needs_human": False, "updated_at": _now()}
+            await conversations.update_one(query, {"$set": released})
             await conversations.update_one({**query, "status": "escalated"}, {"$set": {"status": "open"}})
             await database["shipments"].update_one(
                 {"awb": awb, "status": "escalated"}, {"$set": {"status": "in_progress"}}

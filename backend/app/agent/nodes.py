@@ -15,16 +15,23 @@ from app.agent.prompts import (
     FALLBACK_REPLIES,
     OPT_OUT_REPLIES,
     UNCONFIRMED_REPLIES,
+    build_confirmation_message,
     build_reply_prompt,
     build_system_prompt,
 )
 from app.agent.safety import (
-    _HOUSE_RE,
-    _STREET_RE,
     IST,
     detect_stop_intent,
+    drop_copied,
     guard_outbound_reply,
+    is_abusive,
+    is_offer_request,
     mask_pii,
+    mask_pii_with_map,
+    merge_unit,
+    restore_address,
+    split_landmark,
+    restore_tokens,
     validate_reattempt_date,
 )
 from app.agent.schemas import (
@@ -54,6 +61,7 @@ ExecuteFn = Callable[[str, str, ProposedAction], Awaitable["ResolutionResult"]]
 
 STATE_ADAPTER = TypeAdapter(AgentState)
 HISTORY_LIMIT = 6
+NOTHING_PENDING: AgentState = {"pending_action": None, "awaiting_confirmation": False}
 
 INTENT_ACTIONS: dict[Intent, ActionType] = {
     Intent.RESCHEDULE: ActionType.REATTEMPT,
@@ -65,6 +73,7 @@ INTENT_ACTIONS: dict[Intent, ActionType] = {
     Intent.STATUS_ENQUIRY: ActionType.REDIRECT,
     Intent.OPT_OUT: ActionType.OPT_OUT,
     Intent.ABUSE: ActionType.CLOSE_POLITELY,
+    Intent.DISCOUNT_REQUEST: ActionType.NO_PROMISE,
     Intent.OTHER: ActionType.REDIRECT,
 }
 REQUIRED_FIELDS: dict[Intent, tuple[str, ...]] = {
@@ -73,10 +82,8 @@ REQUIRED_FIELDS: dict[Intent, tuple[str, ...]] = {
     # The TMS replaces the whole address, so a landmark alone cannot be sent.
     Intent.LANDMARK: ("landmark", "address_line1", "city", "pincode"),
 }
-# Pseudo-field: the customer must say yes before a parcel is returned.
-RETURN_CONFIRMATION = "return_confirmation"
 MOCK_DETAIL = "mock"
-# Actions that change the shipment, so the brand must allow them.
+# Actions that change the shipment: the brand must allow them and the customer must confirm them.
 BRAND_GATED_ACTIONS = frozenset(
     {ActionType.REATTEMPT, ActionType.ADDRESS_UPDATE, ActionType.PREPAID, ActionType.RTO}
 )
@@ -99,15 +106,24 @@ _WEEKDAY_RES = [
         r"\bsunday\b|\braviva+r\b|\bitva+r\b|रविवार|इतवार|ஞாயிறு|ஞாயிற்று",
     )
 ]
-_YES_RE = re.compile(
-    r"\W*(?:(?:yes|yep|yeah|ya|ok|okay|sure|confirm\w*|haa?n?|ji|theek|thik|aama?m?|sari)\b"
-    r"|हाँ|हां|जी|ठीक|कन्फर्म|ஆம்|ஆமா|சரி)",
+_YES = (
+    r"(?:\b(?:yes|yep|yeah|ya|ok|okay|sure|confirm(?:ed)?|correct|right|perfect|haa?n?|haanji|ji|theek|thik|sahi"
+    r"|bilkul|aama?m?|sari|go ahead|do it|book it|kar\s*d(?:o|ijiye|ijie|ena|en))\b"
+    r"|हाँ|हां|जी|ठीक|सही|बिल्कुल|कन्फर्म|कर\s*(?:दो|दीजिए|दीजिये|दें)|ஆமாம்|ஆமா|ஆம்|சரி|உறுதி|செய்யுங்கள்)"
+)
+_NO = r"(?:\b(?:no|nope|nahi|nahin|illai)\b|नहीं|नही|இல்லை)"
+_FILLER = r"(?:\b(?:it|is|its|it's|that|that's|thats|hai|please|pls|thanks|thank you|sir|madam)\b|हैं|है)"
+_YES_RE = re.compile(rf"\W*{_YES}", re.IGNORECASE)
+_NO_RE = re.compile(rf"\W*{_NO}", re.IGNORECASE)
+_ONLY_YES_RE = re.compile(rf"{_YES}|{_FILLER}", re.IGNORECASE)
+_ONLY_NO_RE = re.compile(rf"{_NO}|{_FILLER}", re.IGNORECASE)
+# "Ok, but don't return it": read the action back again instead of taking the "ok" as a yes.
+_HOLD_RE = re.compile(
+    rf"{_NO}|\b(?:don['’]?t|not|mat|but|lekin|magar|wait|change|instead)\b|मत|लेकिन|बदल|வேண்டாம்|ஆனால்",
     re.IGNORECASE,
 )
-# "ok, but don't return it": ask again instead of reading the "ok" as a yes.
-_NEGATED_RE = re.compile(r"\b(?:don['’]?t|not|no|mat)\b|मत|வேண்டாம்", re.IGNORECASE)
-_NO_RE = re.compile(r"\W*(?:(?:no|nope|nahi|nahin|mat|illai|venda+m?)\b|नहीं|मत|இல்லை|வேண்டாம்)", re.IGNORECASE)
-_ADDRESS_TOKEN_RE = re.compile(r"\[ADDRESS_\d+\]")
+_CANCEL_RE = re.compile(r"\bcancel|कैंसल|रद्द|ரத்து", re.IGNORECASE)
+_RETURN_RE = re.compile(r"\breturn|\bwa?a?pa?s|\bcancel|वापस|कैंसल|रद्द|ரத்து|திருப்பி", re.IGNORECASE)
 
 
 class Extraction(BaseModel):
@@ -186,23 +202,28 @@ def _message_time(state: AgentState) -> datetime:
     return parse_timestamp(messages[-1].get("timestamp") if messages else None)
 
 
-def _tokenize_addresses(text: str) -> tuple[str, dict[str, str]]:
-    """Swap address text for numbered tokens that only Python can turn back."""
-    originals: dict[str, str] = {}
-
-    def swap(match: re.Match[str]) -> str:
-        token = f"[ADDRESS_{len(originals) + 1}]"
-        originals[token] = match.group()
-        return token
-
-    return _STREET_RE.sub(swap, _HOUSE_RE.sub(swap, text)), originals
-
-
-def _restore_addresses(value: str | None, originals: dict[str, str]) -> str | None:
-    if not value:
+def _plain_answer(text: str) -> bool | None:
+    """Return True for a message that only says yes, False for only no, None for anything else."""
+    if "?" in text:
         return None
-    restored = _ADDRESS_TOKEN_RE.sub(lambda m: originals.get(m.group(), m.group()), value)
-    return None if _ADDRESS_TOKEN_RE.search(restored) or "[REDACTED" in restored else restored
+    if _YES_RE.search(text) and not re.search(r"\w", _ONLY_YES_RE.sub(" ", text)):
+        return True
+    if _NO_RE.search(text) and not re.search(r"\w", _ONLY_NO_RE.sub(" ", text)):
+        return False
+    return None
+
+
+def _confirms(text: str, action: ActionType) -> bool:
+    """Return True when the customer agrees to the action that was read back.
+
+    "Yes" with more words counts unless they hold back or ask something. For a return, which
+    cannot be undone, they must be about the return: "yes, I want it" is not a yes to that.
+    """
+    if (answer := _plain_answer(text)) is not None:
+        return answer
+    if "?" in text or not _YES_RE.match(text) or _HOLD_RE.search(text):
+        return False
+    return bool(_RETURN_RE.search(text)) if action is ActionType.RTO else not _CANCEL_RE.search(text)
 
 
 def _script_language(text: str) -> Language | None:
@@ -241,16 +262,18 @@ def resolve_date(text: str, entities: ExtractedEntities, now: datetime) -> str |
 
 
 def _clean_entities(
-    entities: ExtractedEntities, text: str, originals: dict[str, str], now: datetime
+    entities: ExtractedEntities, text: str, masked: str, token_map: dict[str, str], now: datetime
 ) -> dict[str, Any]:
     """Return only the usable fields stated in this turn."""
     pincode = re.sub(r"\D", "", entities.pincode or "")
+    line, landmark = split_landmark(entities.address_line1, entities.landmark)
+    landmark, city = restore_tokens(landmark, token_map), restore_tokens(entities.city, token_map)
     found = {
         "date": resolve_date(text, entities, now),
         "slot": entities.slot,
-        "address_line1": _restore_addresses(entities.address_line1, originals),
-        "landmark": _restore_addresses(entities.landmark, originals),
-        "city": _restore_addresses(entities.city, originals),
+        "address_line1": restore_address(line, masked, token_map, landmark=landmark, city=city),
+        "landmark": landmark,
+        "city": city,
         "pincode": pincode if re.fullmatch(r"[1-9][0-9]{5}", pincode) else None,
     }
     return {field: value for field, value in found.items() if value}
@@ -262,12 +285,14 @@ def _reply_language(state: AgentState) -> Language:
     return language if not supported or language in supported else supported[0]
 
 
+def _can_reschedule(state: AgentState) -> bool:
+    return ActionType.REATTEMPT in state["brand_config"].allowed_actions
+
+
 def _reply_task(state: AgentState) -> str:
     entities = state["entities"]
     validation = state.get("validation_result")
     errors = ", ".join(validation.errors) if validation else ""
-    if state.get("missing_fields") == [RETURN_CONFIRMATION]:
-        return "Ask the customer to reply YES to confirm returning this parcel to the seller."
     if missing := state.get("missing_fields"):
         known = [name for name, value in entities.model_dump().items() if value and name not in missing]
         return (
@@ -283,16 +308,24 @@ def _reply_task(state: AgentState) -> str:
         slot = f", {entities.slot.value}" if entities.slot else ""
         return f"Say the reattempt request for {entities.date}{slot} is {done}."
     return {
-        ActionType.ADDRESS_UPDATE: f"Say the address update is {done}.",
+        ActionType.ADDRESS_UPDATE: f"Say the address update is {done}."
+        + (" Then ask which day and time slot suits for delivery." if _can_reschedule(state) else ""),
         ActionType.PREPAID: f"Say the switch to online payment is {done}.",
         ActionType.RTO: f"Say the return of the parcel to the seller is {done}.",
-        ActionType.CLOSE_POLITELY: "Close the conversation calmly and politely.",
-        ActionType.NO_PROMISE: "Say you cannot help with payment or offer requests; point to brand support.",
+        ActionType.CLOSE_POLITELY: (
+            "Close the conversation calmly and politely, without arguing. "
+            "Say the support team can help if needed. Ask nothing."
+        ),
+        ActionType.NO_PROMISE: (
+            "Politely say the price cannot be changed here. "
+            "Ask whether to deliver the parcel again or return it to the seller."
+        ),
     }.get(
         outcome.action,
         "Say this request is not available here and point to brand support."
         if errors
-        else "Say you can help reschedule or fix the address; point to brand support for the rest.",
+        else "Steer back to the delivery: offer a new delivery day, a corrected address, online payment "
+        "or a return. Point to brand support for anything else.",
     )
 
 
@@ -308,6 +341,7 @@ async def load_state(state: AgentState, load: LoadFn | None = None) -> AgentStat
     merged: dict[str, Any] = {
         "language": None, "intent": None, "entities": {}, "missing_fields": [], "outcome": None,
         "status": "pending", "human_takeover": False, "opted_out": False,
+        "pending_action": None, "awaiting_confirmation": False,
     }
     merged |= {**saved, **state}
     merged["messages"] = [*saved.get("messages", []), *state.get("messages", [])]
@@ -330,6 +364,7 @@ def _opt_out_update(state: AgentState) -> AgentState:
         "opted_out": True,
         "status": "opted_out",
         "missing_fields": [],
+        **NOTHING_PENDING,
         "outcome": Outcome(action=ActionType.OPT_OUT, success=True),
     }
 
@@ -348,18 +383,53 @@ def route_after_safety(state: AgentState) -> str:
     return "persist_state" if silent else "llm_extract"
 
 
+def _mask_history(state: AgentState, content: str) -> str:
+    """Mask an earlier message. A read-back repeats the address, so that exact text is hidden too."""
+    if line1 := state["entities"].address_line1:
+        content = content.replace(line1, "[REDACTED_ADDRESS]")
+    return mask_pii(content)
+
+
+def _plain_answer_update(state: AgentState, text: str) -> AgentState | None:
+    """Handle a bare yes or no without the LLM, which might repeat old details as new ones."""
+    answer, done = _plain_answer(text), state.get("outcome")
+    if answer is None:
+        return None
+    update: AgentState = {
+        "language": _chosen_language(state) or _script_language(text) or state.get("language"),
+        "outcome": None,
+        "status": "in_progress",
+    }
+    if state["awaiting_confirmation"]:
+        # policy_check runs the pending action on a yes. A no drops it.
+        return update if answer else {**update, **NOTHING_PENDING, "intent": Intent.OTHER}
+    if not done or state.get("missing_fields"):
+        return None
+    if answer and done.action in (ActionType.NO_PROMISE, ActionType.ADDRESS_UPDATE):
+        return {**update, "intent": Intent.RESCHEDULE}  # we offered a new delivery
+    if done.action in BRAND_GATED_ACTIONS:
+        return {**update, "intent": Intent.OTHER}
+    return None
+
+
 async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> AgentState:
     """Extract intent and entities from masked text, then merge into known entities."""
     text, now = _customer_text(state), _message_time(state)
-    tokenized, originals = _tokenize_addresses(text)
-    previous_intent = state.get("intent")
-    pending = previous_intent if state.get("missing_fields") else None
+    if (update := _plain_answer_update(state, text)) is not None:
+        return update
+    # The map stays in this function: it is not logged, saved or sent.
+    masked, token_map = mask_pii_with_map(text)
+    awaiting, done = state["awaiting_confirmation"], state.get("outcome")
+    pending = state.get("intent") if state.get("missing_fields") or awaiting else None
+    if not pending and done and done.success and done.action is ActionType.ADDRESS_UPDATE:
+        pending = Intent.RESCHEDULE  # the last reply asked for a delivery slot
 
-    history = state["messages"][: -len(_new_customer_messages(state))]
+    history, previous = state["messages"][: -len(_new_customer_messages(state))], ""
     messages: ChatMessages = [("system", build_system_prompt(f"{now:%A %Y-%m-%d %H:%M}", pending))]
     if history and history[-1]["role"] == "assistant":
-        messages.append(("ai", mask_pii(history[-1]["content"])))
-    messages.append(("human", mask_pii(tokenized)))
+        previous = _mask_history(state, history[-1]["content"])
+        messages.append(("ai", previous))
+    messages.append(("human", masked))
 
     try:
         result: Extraction = await _call_llm(llm, messages, Extraction)
@@ -375,14 +445,38 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
             "language": _chosen_language(state) or state.get("language"),
         }
 
-    declined_return = state.get("missing_fields") == [RETURN_CONFIRMATION] and _NO_RE.match(text)
-    if pending and intent in (Intent.OTHER, Intent.LANDMARK) and not declined_return:
+    entities = entities.model_copy(update={
+        field: drop_copied(getattr(entities, field), masked, previous)
+        for field in ("address_line1", "landmark", "city")
+    })
+    found = _clean_entities(entities, text, masked, token_map, now)
+    if "address_line1" in found:
+        found["address_line1"] = merge_unit(found["address_line1"], state["entities"].address_line1)
+    if awaiting and _YES_RE.match(text):
+        # "Yes, please do": the LLM may copy the address from our own message. Keep only what is new.
+        for field in ("address_line1", "landmark", "city"):
+            if field in found and found[field].casefold() not in text.casefold():
+                del found[field]
+
+    unclear = intent in (Intent.OTHER, Intent.STATUS_ENQUIRY)
+    if (unclear or intent is Intent.REFUSAL) and is_offer_request(text):
+        intent = Intent.DISCOUNT_REQUEST
+    elif (unclear or intent is Intent.REFUSAL) and is_abusive(text):
+        intent = Intent.ABUSE
+    elif unclear and not pending and found.get("address_line1"):
+        intent = Intent.ADDRESS_CORRECTION  # "I live at ..." without saying that the address is wrong
+    elif awaiting and unclear:
+        # Without new details, a "no" drops the action and anything else gets the read-back again.
+        intent = Intent.OTHER if _NO_RE.match(text) and not found else pending
+    elif pending and intent is Intent.OTHER:
         intent = pending
-    found = _clean_entities(entities, text, originals, now)
+    elif pending is Intent.ADDRESS_CORRECTION and intent is Intent.LANDMARK:
+        intent = pending
+    if INTENT_ACTIONS[intent] is ActionType.ADDRESS_UPDATE and found and found.keys() <= {"date", "slot"}:
+        intent = Intent.RESCHEDULE  # only a delivery time was given, so the address is not written again
     merged = state["entities"].model_copy(update=found)
 
     # "Change it again" after a completed action needs new details, not a repeat of the old ones.
-    done = state.get("outcome")
     if done and done.action is INTENT_ACTIONS[intent] and not found:
         merged = merged.model_copy(update=dict.fromkeys(REQUIRED_FIELDS.get(intent, ())))
 
@@ -404,33 +498,19 @@ def _shipment_city(state: AgentState, pincode: str | None) -> str | None:
 
 
 def policy_check(state: AgentState) -> AgentState:
-    """Map the intent to an action and validate it with deterministic rules."""
+    """Map the intent to an action, validate it, and hold every TMS write until the customer confirms."""
     intent, entities = state.get("intent"), state["entities"]
     if state.get("last_error") or intent is None:
         return {}
 
     action = INTENT_ACTIONS[intent]
-    if action is ActionType.REDIRECT and not guard_outbound_reply(_customer_text(state))[0]:
-        action = ActionType.NO_PROMISE
-
     if action in BRAND_GATED_ACTIONS and action not in state["brand_config"].allowed_actions:
         error = f"action_not_allowed:{action.value}"
         return {
             "proposed_action": ProposedAction(action=ActionType.REDIRECT, reason=error),
             "validation_result": ValidationResult(is_valid=False, errors=[error]),
             "missing_fields": [],
-        }
-
-    if action is ActionType.RTO:
-        asked = state.get("missing_fields") == [RETURN_CONFIRMATION]
-        text = _customer_text(state)
-        confirmed = asked and _YES_RE.match(text) and not _NEGATED_RE.search(text)
-        return {
-            "proposed_action": ProposedAction(action=action, reason=intent.value),
-            "validation_result": ValidationResult(
-                is_valid=bool(confirmed), errors=[] if confirmed else [f"missing_{RETURN_CONFIRMATION}"]
-            ),
-            "missing_fields": [] if confirmed else [RETURN_CONFIRMATION],
+            **NOTHING_PENDING,
         }
 
     missing = [field for field in REQUIRED_FIELDS.get(intent, ()) if not getattr(entities, field)]
@@ -445,21 +525,58 @@ def policy_check(state: AgentState) -> AgentState:
             errors = [*date_errors, *errors]
             missing = ["date", *missing]
             entities = entities.model_copy(update={"date": None})
+    proposed = ProposedAction(action=action, entities=entities, reason=intent.value)
+    held = action in BRAND_GATED_ACTIONS and not missing and not _is_confirmed(state, proposed)
     return {
         "entities": entities,
-        "proposed_action": ProposedAction(action=action, entities=entities, reason=intent.value),
+        "proposed_action": proposed,
         "validation_result": ValidationResult(is_valid=not errors, errors=errors),
         "missing_fields": missing,
+        "pending_action": proposed if held else None,
+        "awaiting_confirmation": held,
     }
 
 
+def _is_confirmed(state: AgentState, proposed: ProposedAction) -> bool:
+    """Return True for a yes to exactly the action and details that were read back."""
+    pending = state.get("pending_action")
+    return bool(
+        state["awaiting_confirmation"]
+        and pending
+        and (pending.action, pending.entities) == (proposed.action, proposed.entities)
+        and _confirms(_customer_text(state), proposed.action)
+    )
+
+
 def route_after_policy(state: AgentState) -> str:
-    return "clarify_missing" if state.get("missing_fields") else "tool_call"
+    held = state.get("missing_fields") or state["awaiting_confirmation"]
+    return "clarify_missing" if held else "tool_call"
 
 
 def clarify_missing(state: AgentState) -> AgentState:
-    """Hold the action until the customer gives the missing fields."""
+    """Hold the action until the customer gives the missing fields or confirms it."""
     return {"status": "in_progress", "outcome": None}
+
+
+def _done(state: AgentState, action: ActionType, detail: str) -> AgentState:
+    """Record a completed action. A new address also needs a delivery slot, so go on to that."""
+    update: AgentState = {"outcome": Outcome(action=action, success=True, detail=detail), "status": "resolved"}
+    entities = state["entities"]
+    if (
+        action is ActionType.ADDRESS_UPDATE
+        and _can_reschedule(state)
+        and entities.date
+        and entities.slot
+        and validate_reattempt_date(entities.date, _message_time(state)).is_valid
+    ):
+        # The slot is already known, so only a yes is needed.
+        reattempt = ProposedAction(
+            action=ActionType.REATTEMPT, entities=entities, reason=Intent.RESCHEDULE.value
+        )
+        update |= {
+            "intent": Intent.RESCHEDULE, "pending_action": reattempt, "awaiting_confirmation": True,
+        }
+    return update
 
 
 async def tool_call(state: AgentState, execute: ExecuteFn | None = None) -> AgentState:
@@ -477,10 +594,7 @@ async def tool_call(state: AgentState, execute: ExecuteFn | None = None) -> Agen
         }
     if execute is None:
         logger.info("mock action %s for %s", proposed.action.value, state["conversation_id"])
-        return {
-            "outcome": Outcome(action=proposed.action, success=True, detail=MOCK_DETAIL),
-            "status": "resolved",
-        }
+        return _done(state, proposed.action, MOCK_DETAIL)
 
     try:
         result = await execute(state["awb"], state["conversation_id"], proposed)
@@ -489,10 +603,7 @@ async def tool_call(state: AgentState, execute: ExecuteFn | None = None) -> Agen
         logger.warning("tool_call failed: %s", type(exc).__name__)
         confirmed, error = False, type(exc).__name__
     if confirmed:
-        return {
-            "outcome": Outcome(action=proposed.action, success=True, detail="confirmed"),
-            "status": "resolved",
-        }
+        return _done(state, proposed.action, "confirmed")
     if error == "pincode_unserviceable":  # the customer can fix this one
         return {
             # The city goes too if it came from the shipment: the next pincode may be elsewhere.
@@ -528,11 +639,15 @@ async def reply_generator(state: AgentState, llm: LLMCallable = openai_llm) -> A
     if outcome and not outcome.success:
         content = UNCONFIRMED_REPLIES[language]
         return {"messages": [*state["messages"], {"role": "assistant", "content": content}]}
+    if state["awaiting_confirmation"] and (pending := state.get("pending_action")):
+        # Fixed text, also after an LLM error: a later "yes" must always follow a read-back.
+        content = build_confirmation_message(language, pending, address_done=outcome is not None)
+        return {"messages": [*state["messages"], {"role": "assistant", "content": content}]}
     reply: Any = None
     if not error:
         prompt = build_reply_prompt(state["brand_config"], language, _reply_task(state))
         history: ChatMessages = [
-            ("human" if m["role"] == "customer" else "ai", mask_pii(m["content"]))
+            ("human" if m["role"] == "customer" else "ai", _mask_history(state, m["content"]))
             for m in state["messages"][-HISTORY_LIMIT:]
             if m["role"] != "system"
         ]

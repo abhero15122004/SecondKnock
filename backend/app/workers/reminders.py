@@ -101,8 +101,8 @@ async def _enqueue_voice(conversation_id: str, when: datetime) -> None:
 
 
 async def mock_send(conversation_id: str, text: str) -> None:
-    """Placeholder until a messaging channel is connected. Sends nothing."""
-    logger.info("MOCKED reminder for conversation %s: nothing was sent", conversation_id)
+    """Placeholder until WhatsApp is connected. The reminder appears in the web chat only."""
+    logger.info("MOCKED reminder for conversation %s: shown in the web chat only", conversation_id)
 
 
 # --- Reminder lifecycle ------------------------------------------------------
@@ -193,6 +193,68 @@ async def auto_cancel_reminder(database: AsyncDatabase, conversation_id: str) ->
     return await cancel_reminder(database, conversation_id, reason) if reason else False
 
 
+async def _show_in_chat(
+    database: AsyncDatabase, conversation: dict[str, Any], text: str, language: str
+) -> None:
+    """Add the reminder to the chat.
+
+    The agent's own state is left alone: it must still see its last question, for example a
+    read-back that is waiting for a yes.
+    """
+    conversation_id, now = conversation["conversation_id"], datetime.now(timezone.utc)
+    try:
+        await database["messages"].insert_one(
+            {
+                "_id": f"{conversation_id}:reminder",  # fixed, so a chat never shows two
+                "conversation_id": conversation_id,
+                "awb": conversation.get("awb"),
+                "role": "assistant",
+                "content": text,
+                "language": language,
+                "channel": "web_whatsapp",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+    except DuplicateKeyError:
+        pass
+
+
+async def escalate_silent_customer(database: AsyncDatabase, conversation_id: str) -> bool:
+    """Hand a conversation without any reply to the ops team. Returns False if it just changed.
+
+    The agent is not paused, so a customer who writes later still gets an answer.
+    """
+    conversations = database["conversations"]
+    conversation = await conversations.find_one({"conversation_id": conversation_id})
+    if block_reason(conversation):
+        return False
+    # Matching what was read skips the update if the customer or an operator acted just now.
+    unchanged = {
+        name: conversation.get(name) for name in ("last_message_id", "status", "human_takeover", "opted_out")
+    }
+    now = datetime.now(timezone.utc)
+    result = await conversations.update_one(
+        {"conversation_id": conversation_id, **unchanged},
+        {
+            "$set": {
+                "status": "escalated",
+                "needs_human": True,
+                "escalation_reason": "no_reply",
+                "escalated_at": now,
+                "updated_at": now,
+            }
+        },
+    )
+    if not result.matched_count:
+        return False
+    await database["shipments"].update_one(
+        {"awb": conversation.get("awb"), "opted_out": {"$ne": True}},
+        {"$set": {"status": "escalated", "updated_at": now}},
+    )
+    return True
+
+
 async def send_reminder(
     database: AsyncDatabase,
     conversation_id: str,
@@ -201,7 +263,7 @@ async def send_reminder(
     enqueue_voice: EnqueueFn = _enqueue_voice,
     due_at: datetime | None = None,
 ) -> str:
-    """Send the reminder once and queue the voice fallback. Returns the final status.
+    """Send the reminder once, show it in the chat and queue the voice fallback. Returns the final status.
 
     With the mock sender the steps still run, but the record and timeline say `dry_run`.
 
@@ -226,19 +288,21 @@ async def send_reminder(
     if reason := await contact_block_reason(database, conversation_id, reminder):
         return await finish("cancelled", **{"metadata.reason": reason})
     conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
-    text = REMINDER_TEXTS.get(conversation.get("language"), REMINDER_TEXTS["en"])
+    language = conversation.get("language")
+    language = language if language in REMINDER_TEXTS else "en"
+    text = REMINDER_TEXTS[language]
     try:
         await send(conversation_id, text)
     except Exception as exc:
         logger.warning("reminder failed for %s: %s", conversation_id, type(exc).__name__)
         return await finish("failed", **{"metadata.reason": type(exc).__name__})
 
+    await _show_in_chat(database, conversation, text, language)
     dry_run = send is mock_send
     delivery = "mocked" if dry_run else "live"
     status = await finish(
         "sent", sent_at=started, **{"metadata.dry_run": dry_run, "metadata.delivery": delivery}
     )
-    await enqueue_voice(conversation_id, next_contact_time(datetime.now(timezone.utc) + VOICE_DELAY))
     if reminder.get("awb"):
         await record_stage(
             database,
@@ -247,6 +311,8 @@ async def send_reminder(
             conversation_id=conversation_id,
             metadata={"channel": "reminder", "attempt_number": 1, "delivery": delivery, "dry_run": dry_run},
         )
+    # Last, so that the chat and the timeline are complete even when the broker is down.
+    await enqueue_voice(conversation_id, next_contact_time(datetime.now(timezone.utc) + VOICE_DELAY))
     return status
 
 

@@ -1,5 +1,7 @@
 """Tests for the TMS rate limiter, retries and typed operations (mock transport, no live calls)."""
 
+import asyncio
+import hashlib
 import json
 import logging
 from email.utils import format_datetime
@@ -21,7 +23,7 @@ from app.integrations.tms.client import (
     TMSValidationError,
     get_available_slots,
 )
-from app.integrations.tms.rate_limiter import RateLimiter, parse_retry_after
+from app.integrations.tms.rate_limiter import RateLimiter, api_key_id, get_shared_rate_limiter, parse_retry_after
 from app.integrations.tms.retry import MAX_DELAY_SECONDS, backoff_delay
 
 
@@ -227,6 +229,80 @@ async def test_api_key_override_is_per_request_and_not_logged(caplog: pytest.Log
 def test_clients_from_settings_share_one_limiter() -> None:
     settings = Settings(tms_base_url="http://tms.test")
     assert TMSClient.from_settings(settings).rate_limiter is TMSClient.from_settings(settings).rate_limiter
+
+
+# --- One limiter per API key -------------------------------------------------
+
+
+@pytest.fixture
+def keyed():
+    """A client without its own limiter, and the authorization header of each request."""
+    sent, replies = [], []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers["Authorization"])
+        return replies.pop(0) if replies else httpx.Response(200, json={"ok": True})
+
+    client = TMSClient(
+        "http://tms.test", "default-key", auth_header_name="Authorization", auth_scheme="Bearer",
+        transport=httpx.MockTransport(handle), rate_limit_per_minute=2, max_retries=0,
+    )
+    return client, sent, replies
+
+
+def test_each_api_key_has_its_own_limiter(keyed) -> None:
+    first, second = get_shared_rate_limiter("key-one"), get_shared_rate_limiter("key-two")
+    assert first is not second
+    assert get_shared_rate_limiter(" key-one ") is first  # sent to the TMS as the same key
+    assert get_shared_rate_limiter("") is get_shared_rate_limiter()
+
+
+def test_only_a_hash_of_the_key_is_kept(monkeypatch) -> None:
+    seen = []
+    monkeypatch.setattr(
+        "app.integrations.tms.rate_limiter._limiter_for_id", lambda *args: seen.append(args) or RateLimiter()
+    )
+    get_shared_rate_limiter("secret-key", 5)
+    assert seen == [(hashlib.sha256(b"secret-key").hexdigest()[:12], 5)] == [(api_key_id("secret-key"), 5)]
+
+
+@pytest.mark.asyncio
+async def test_a_used_up_key_does_not_block_another(keyed) -> None:
+    client, sent, _ = keyed
+    async with client:
+        for _ in range(2):
+            await client.get_shipment("A1", api_key="grader-1")
+        with pytest.raises(TimeoutError):  # its third request has to wait
+            async with asyncio.timeout(0.05):
+                await client.get_shipment("A1", api_key="grader-1")
+        async with asyncio.timeout(5):
+            await client.get_shipment("A1", api_key="grader-2")
+            await client.get_shipment("A1")  # the configured key is separate too
+    assert sent == ["Bearer grader-1"] * 2 + ["Bearer grader-2", "Bearer default-key"]
+
+
+@pytest.mark.asyncio
+async def test_a_429_pauses_only_its_own_key(keyed) -> None:
+    client, _, replies = keyed
+    replies.append(httpx.Response(429, headers={"Retry-After": "60"}))
+    async with client:
+        with pytest.raises(TMSRateLimitError):
+            await client.get_shipment("A1", api_key="grader-1")
+        async with asyncio.timeout(5):
+            await client.get_shipment("A1", api_key="grader-2")
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await client.get_shipment("A1", api_key="grader-1")
+
+
+@pytest.mark.asyncio
+async def test_clients_with_the_same_key_share_its_limit(keyed) -> None:
+    client, _, _ = keyed
+    other = TMSClient("http://tms.test", "grader-1", rate_limit_per_minute=2)
+    async with client:
+        for _ in range(2):
+            await client.get_shipment("A1", api_key="grader-1")
+    assert other.rate_limiter._reserve() > 0 and client.rate_limiter._reserve() == 0
 
 
 def test_slots() -> None:
