@@ -71,8 +71,8 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title=settings.app_name,
         description=(
-            "Day 1 foundation for Dellivery NDR Rescue — an AI-powered "
-            "multilingual Non-Delivery Report resolution platform."
+            "AI agent that rescues failed deliveries (NDRs) over chat in English, Hindi, Hinglish "
+            "and Tamil, and writes the confirmed result to the Dellivery TMS."
         ),
         version="0.1.0",
         debug=settings.debug,

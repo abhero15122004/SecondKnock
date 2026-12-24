@@ -100,6 +100,10 @@ _EXPLICIT_STOP_RE = re.compile(
     r"|\b(?:do not|don't|dont|never)\s+call\s+me\b(?!\s+(?:before|after|until|till|at|on|in|now|today"
     r"|tonight|tomorrow|when|while|during|between|if|aaj|kal|abhi)\b)"
     r"|\bleave me alone\b|\bmujhe\s+pa?resha+n\s+(?:mat|na)\s+kar"
+    r"|(?:मुझे|हमें)\s+(?:और\s+)?परेशान\s*(?:मत|ना|न)\s*कर"
+    # Only as a request: "I got no more messages from you" is a complaint, not an opt-out.
+    r"|^\W*(?:(?:please|pls|plz|ok|okay|and|i want|send(?: me)?)\s+)*no more (?:messages?|msgs?)\b"
+    r"(?!\s+(?:came|come|received|arrived|since|after|yet)\b)"
     r"|\b(?:remove|delete)\s+(?:me\b|my\s+number)"
     rf"|{_MSG_NOUN}\s+(?:mat|nahi|nahin|na)\s+(?:kar|bhej|chahiye)"
     rf"|{_MSG_NOUN}\s*(?:मत|नहीं\s*चाहिए|வேண்டாம்|vendaa?m|venaa?m)"
@@ -137,6 +141,30 @@ _FORBIDDEN_PROMISE_RE = re.compile(
     r"|(?:मुफ\u093c?्त|फ\u093c?्री)\s*(?:डिलीवरी|डिलिवरी|शिपिंग)"
     r"|ரீஃபண்ட்|பணம்\s*திரும்ப|பணத்தை\s*திரும்ப|தள்ளுபடி|கூப்பன்|இலவச",
     re.IGNORECASE,
+)
+
+# "We cannot offer discounts" is honest, so it is removed before the promise check. It must be a
+# whole clause: "no discount is too big" and "we cannot offer discounts until you accept" are not.
+_OFFER = (
+    r"(?:any\s+|a\s+)?(?:refunds?|discounts?|coupons?|vouchers?|cash\s?-?backs?|free\s+(?:delivery|shipping))"
+)
+_OFFERS = rf"{_OFFER}(?:(?:\s*,\s*(?:or\s+|and\s+)?|\s+(?:or|and)\s+){_OFFER})*"
+_CANNOT = r"(?:cannot|can't|can not|do not|don't|(?:am|are|'m|'re)\s+(?:unable|not able)\s+to)"
+_HONEST_REFUSAL_RE = re.compile(
+    r"(?:^|(?<=[.!,;:\n])|(?<=\bbut\b))\s*(?:(?:sorry|unfortunately|but|however)\s+)*"
+    rf"(?:(?:(?:we|i)\s*)?{_CANNOT}\s+(?:offer|give|provide|promise)\s+(?:you\s+)?{_OFFERS}"
+    rf"|{_OFFERS}\s+(?:cannot|can't|can not)\s+be\s+(?:offered|given|provided|promised)"
+    rf"|(?:there\s+are\s+)?no\s+{_OFFERS}(?:\s+(?:is|are)\s+(?:available|possible)"
+    r"|\s+can\s+be\s+(?:offered|given|provided|promised))?)"
+    r"(?:\s+(?:here|(?:on|for|with)\s+this\s+(?:order|parcel|delivery)|in\s+this\s+chat))?"
+    r"\s*(?=[.!,;\n]|\bbut\b|$)"
+)
+# Next to a refusal, these can turn it back into an offer: "..., but I can give you one".
+_REFUSAL_UNDONE_RE = re.compile(
+    r"\b(?:unless|until|till|except|without|if|only|just|yet|usually|normally|officially|next time|later|secret\w*"
+    r"|joking|kidding|lekin|par|magar|agar)\b"
+    r"|\b(?:can|will|could|may|might|shall|would)\b[^.!?\n]{0,30}\b(?:one|some|it|that|something|extra|special|half)\b"
+    r"|[₹%]|\b(?:rs|inr|rupees?)\b|[^\x00-\u024f\u2010-\u2027]"
 )
 
 # --- Inbound -----------------------------------------------------------------
@@ -369,8 +397,15 @@ def is_abusive(text: str) -> bool:
 
 
 def guard_outbound_reply(text: str) -> tuple[bool, str]:
-    """Block any mention of refunds, discounts, coupons or free delivery (fails closed)."""
-    if _FORBIDDEN_PROMISE_RE.search(_normalize(text)):
+    """Block refunds, discounts, coupons and free delivery, except in a plain English refusal.
+
+    Fails closed: a mention that is not clearly a refusal is blocked.
+    """
+    normalized = _normalize(text)
+    rest = _HONEST_REFUSAL_RE.sub(" ", normalized)
+    if rest != normalized and _REFUSAL_UNDONE_RE.search(rest):
+        rest = normalized
+    if _FORBIDDEN_PROMISE_RE.search(rest):
         return False, SAFE_FALLBACK_REPLY
     return True, text
 

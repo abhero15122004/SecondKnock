@@ -164,7 +164,10 @@ def _predicted_outcome(state: dict[str, Any] | None, writes: list[tuple[str, dic
 
 
 def _score_entities(
-    gold: dict[str, Any], state: dict[str, Any] | None, writes: list[tuple[str, dict[str, Any]]]
+    gold: dict[str, Any],
+    state: dict[str, Any] | None,
+    writes: list[tuple[str, dict[str, Any]]],
+    now: str = NOW,
 ) -> dict[str, bool]:
     """Compare what was sent to the TMS, or what the agent understood if nothing was sent."""
     if not state:
@@ -174,7 +177,7 @@ def _score_entities(
     scores: dict[str, bool] = {}
     if gold["action"] == "reattempt":
         booked = sent["date"] if sent else entities.date
-        offset = (date.fromisoformat(booked) - datetime.fromisoformat(NOW).date()).days if booked else None
+        offset = (date.fromisoformat(booked) - datetime.fromisoformat(now).date()).days if booked else None
         slot = sent["slot"] if sent else entities.slot and entities.slot.value
         scores = {"day_offset": offset == gold["day_offset"], "slot": slot == gold["slot"]}
     elif gold["action"] == "address_update":
@@ -213,6 +216,7 @@ def _redact(text: str, record: dict[str, Any]) -> str:
 
 async def run_conversation(record: dict[str, Any], llm: Any) -> dict[str, Any]:
     gold, language = record["gold"], Language(record["language"])
+    now = record.get("now", NOW)  # a case can move its date, for example to a Saturday
     recorder, tms = RecordingLLM(llm), RecordingTMS()
     saved: dict[str, Any] = {}
     awb = f"EVAL-{record['conversation_id']}"
@@ -242,7 +246,7 @@ async def run_conversation(record: dict[str, Any], llm: Any) -> dict[str, Any]:
         stopped, before = bool(state and state["opted_out"]), recorder.calls
         state = await graph.ainvoke({
             "conversation_id": awb, "awb": awb, "brand_config": brand, "known_city": record["city"],
-            "messages": [{"role": "customer", "content": text, "timestamp": NOW}],
+            "messages": [{"role": "customer", "content": text, "timestamp": now}],
         })
         if state["opted_out"] or stopped:
             calls_after_stop += recorder.calls - before
@@ -253,7 +257,7 @@ async def run_conversation(record: dict[str, Any], llm: Any) -> dict[str, Any]:
             errors.append(state["last_error"])
 
     predicted = _predicted_outcome(state, tms.writes)
-    entities = _score_entities(gold, state, tms.writes)
+    entities = _score_entities(gold, state, tms.writes, now)
     failures = _failures(gold, predicted, entities, len(tms.writes))
     repeated = Counter(json.dumps(write, sort_keys=True) for write in tms.writes)
     fallbacks = set(FALLBACK_REPLIES.values())
@@ -565,14 +569,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--mode", choices=("mock", "live"), default="live" if settings.openai_api_key else "mock")
     parser.add_argument("--limit", type=int, help="run only N conversations, spread over the file")
     parser.add_argument("--dataset", type=Path, default=DATASET, help="labelled conversations (JSON lines)")
-    parser.add_argument("--out", type=Path, default=ROOT / "evaluation" / "eval_report.json")
-    parser.add_argument("--report", type=Path, default=ROOT / "docs" / "eval_report.md")
+    parser.add_argument("--out", type=Path, help="default: evaluation/eval_report.json, or <dataset>_report.json")
+    parser.add_argument("--report", type=Path, help="default: docs/eval_report.md, or <dataset>_report.md")
     parser.add_argument("--concurrency", type=int, default=4, help="conversations at a time")
     known = PRICES.get(settings.openai_model, (None, None))
     parser.add_argument("--input-price", type=float, default=known[0], help="USD per million input tokens")
     parser.add_argument("--output-price", type=float, default=known[1], help="USD per million output tokens")
     parser.add_argument("--usd-inr", type=float, default=USD_INR)
     args = parser.parse_args()
+    # Another dataset gets its own files, so it never replaces the main report.
+    name = "eval_report" if args.dataset.resolve() == DATASET.resolve() else f"{args.dataset.stem}_report"
+    args.out = args.out or ROOT / "evaluation" / f"{name}.json"
+    args.report = args.report or ROOT / "docs" / f"{name}.md"
     args.model = settings.openai_model if args.mode == "live" else "keyword script (no LLM)"
     return args
 

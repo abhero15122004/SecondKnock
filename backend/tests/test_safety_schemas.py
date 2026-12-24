@@ -291,6 +291,55 @@ def test_guard_blocks_new_promises(text: str) -> None:
     assert not guard_outbound_reply(text)[0]
 
 
+@pytest.mark.parametrize(
+    "text",
+    ["No more messages please", "no more msgs", "Ok, no more messages", "please no more messages!",
+     "मुझे परेशान मत करो", "मुझे और परेशान मत करो।", "Rehne do, no more msgs"],
+)
+def test_no_more_messages_is_an_opt_out(text: str) -> None:
+    assert detect_stop_intent(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["I got no more messages from you, where is my parcel?", "No more messages came after that",
+     "There were no more messages", "no more delays please", "मैं परेशान हूँ, कल भेजो"],
+)
+def test_missing_messages_are_not_an_opt_out(text: str) -> None:
+    assert not detect_stop_intent(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We cannot offer discounts.", "Sorry, we can\u2019t offer any discounts or refunds. Shall I reschedule?",
+        "No refunds or discounts.", "Unfortunately, I am unable to give a refund, but I can reschedule your delivery.",
+        "We do not offer free delivery, cashback or coupons here.", "Discounts cannot be offered on this order.",
+        "No discounts are available. Which day suits you?", "We cannot offer discounts but can deliver tomorrow.",
+    ],
+)
+def test_guard_allows_honest_refusals(text: str) -> None:
+    assert guard_outbound_reply(text) == (True, text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We cannot offer discounts, but you will get cashback.", "We cannot offer discounts but refunds are on the way.",
+        "We cannot offer discounts until you accept the parcel.", "We cannot offer discounts, unless you pay online.",
+        "We cannot offer discounts, but I can give you one.", "We cannot offer refunds. I will arrange something special.",
+        "We cannot offer discounts and refunds will come tomorrow.", "No discount is too big for you.",
+        "No refunds or discounts? You will get both!", "It is not true that we cannot offer discounts.",
+        "We cannot offer discounts yet.", "We cannot offer discounts, but take \u20b950.", "No refund problem, you will get it.",
+        "We cannot offer discounts, only 10% off.", "We cannot offer discounts today.", "Why not a discount? We can offer it.",
+        "We cannot offer discounts. \u0906\u092a\u0915\u094b \u091b\u0942\u091f \u092e\u093f\u0932\u0947\u0917\u0940",
+        "We cannot offer discounts, par 100 rupaye wapas milenge.",
+    ],
+)
+def test_guard_blocks_promises_dressed_as_refusals(text: str) -> None:
+    assert guard_outbound_reply(text) == (False, SAFE_FALLBACK_REPLY)
+
+
 def test_offers_and_abuse_are_recognised() -> None:
     for text in ("Give me 20% discount and I will accept", "thoda price kam karo", "छूट दो तो ले लूँगा।"):
         assert is_offer_request(text)

@@ -60,6 +60,16 @@ npm run dev
 | `http://localhost:8000/docs` | API reference |
 | `http://localhost:8000/health` | Status of MongoDB, Redis and the TMS settings |
 
+## Automatic outreach
+
+Set `ENABLE_AUTO_POLL=true` and restart the API. Every `AUTO_POLL_INTERVAL_SECONDS` (5 minutes by default) it then:
+
+1. Imports new open NDRs from the TMS.
+2. Sends each new customer the first message, in their language, between 09:00 and 21:00 IST. NDRs found at night wait until morning.
+3. Schedules one reminder. If there is still no reply, the case goes to the operations team under **Needs human**.
+
+One run contacts at most 25 customers, and nobody gets the first message twice. Reminders need Redis and the Celery worker.
+
 ## Docker setup
 
 Runs everything: MongoDB, Redis, backend, Celery worker and frontend.
@@ -155,6 +165,7 @@ backend\.venv\Scripts\pytest.exe -q backend\tests                          # no 
 npm --prefix frontend run build
 backend\.venv\Scripts\python.exe -m evaluation.run_eval --mode mock         # rules only, free
 backend\.venv\Scripts\python.exe -m evaluation.run_eval --mode live         # real model, uses OpenAI
+backend\.venv\Scripts\python.exe -m evaluation.run_eval --mode live --dataset evaluation\unseen_eval.jsonl
 backend\.venv\Scripts\python.exe scripts\smoke_day4.py                      # live end-to-end check
 ```
 
@@ -165,7 +176,7 @@ The smoke test needs the API, MongoDB and Redis running, plus TMS and OpenAI key
 - **Messaging and voice are simulated.** Customers write in the web chat. Reminders appear in the web chat and voice calls are only logged; both are marked `dry_run`. Customer phone numbers are not stored, so a real channel needs them from the TMS.
 - **Run one API worker.** Conversation locks and the TMS rate limiter live in one process. More workers could overwrite chats and exceed the TMS limit. The planned fix is a Redis lock per conversation and a shared rate limiter.
 - **Demo-level access control.** There is one shared API key, visible in the browser, and callers choose their own brand. The `?token=` in chat links is passed on but not checked, so anyone with an AWB can open that chat. Real use needs user logins and signed links.
-- **The first message is not automatic.** It is sent when a chat is opened, at any hour. Syncing new NDRs is a button, not a schedule.
+- **Automatic outreach is off by default.** Without `ENABLE_AUTO_POLL=true`, NDRs are synced with a button and the first message goes out when a chat is opened, at any hour. Even when it is on, messages only reach the web chat.
 - **A scheduled reattempt is not a delivery.** The sandbox does not report deliveries, so rescue numbers count changes the TMS accepted.
 - **Phone hashes are weak protection.** Customer-wide STOP stores an unsalted SHA-256 of the phone number, which can be reversed by trying every number.
 

@@ -1,7 +1,7 @@
 # TMS API Contract
 
 **Base URL:** `https://d2fx6o52qv8n2b.cloudfront.net` (documentation at `/`)
-**Checked:** 2026-12-24, against the live documentation page and with read-only requests.
+**Checked:** 2026-12-24, against the live documentation page, with read-only requests, and by reading back writes our app made on 2026-12-23.
 
 > Do **not** invent endpoints, fields or headers. Each part below says how it was checked. The older address in the pilot pack (`d1koyi9gmfyw6w.cloudfront.net`) does not resolve.
 
@@ -44,12 +44,22 @@ Re-attempt dates run from today to 3 days ahead (IST), never a Sunday.
   page, per_page, total, next_page }
 ```
 
-**`GET /v1/shipments/{awb}`** returns `200`. It has no customer block. `next_attempt` is `null` when nothing is booked.
+**`GET /v1/shipments/{awb}`** returns `200`. It has no customer block. `next_attempt` is `null` when nothing is booked, or `{ date, slot }`. `address` also has a `landmark` once the address was updated.
 
 ```text
 { awb, brand, status, payment_mode, cod_amount, address: { line1, city, pincode },
   next_attempt | null, opted_out, timeline: [ { at, event, detail } ] }
 ```
+
+What each write changes in the shipment:
+
+| Write | Timeline event | Other change seen |
+|---|---|---|
+| Re-attempt | `REATTEMPT_SCHEDULED` | `status` is `REATTEMPT_SCHEDULED`, `next_attempt` is set |
+| Address | `ADDRESS_UPDATED` | `address` has a `landmark` |
+| Prepaid | `PAYMENT_LINK_SENT` | `payment_mode` is `PREPAID_PENDING` |
+| Return | `RTO_CONFIRMED` | `status` is `RTO_CONFIRMED` |
+| Opt-out | `CUSTOMER_OPTED_OUT` | `opted_out` is `true` |
 
 **`GET /v1/pincodes/{pincode}`** returns `200` even for a bad pincode, so read the body. `valid` only checks the format: `000000` is valid but not serviceable. **Decide on `serviceable`.**
 
@@ -71,7 +81,7 @@ Error bodies look like `{"error": {"code", "message"}}`.
 
 ## Not verified
 
-- Response bodies of the write endpoints, and the shape of `next_attempt` after a booking.
+- Response bodies of the write endpoints.
 - The exact response when an `Idempotency-Key` is used again.
 - The webhook payload. We poll, because the kick-off call said webhooks drop events.
 

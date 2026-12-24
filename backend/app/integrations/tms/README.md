@@ -1,30 +1,53 @@
-# Dellivery TMS Integration (`app/integrations/tms`)
+# Dellivery TMS client
 
-## Day 1 Status
-Only the **safe HTTPX client foundation** (`client.py`) is implemented:
-- Configurable `base_url`, `timeout_seconds`, `connect_timeout_seconds`, `auth_header_name`, and `auth_scheme`
-- Lazy reusable `httpx.AsyncClient` lifecycle (`__aenter__` / `__aexit__` / `close()`)
-- Centralized `request()` + `_parse_response()` with typed exceptions:
-  - `TMSConfigurationError`
-  - `TMSAuthenticationError` (401/403)
-  - `TMSRateLimitError` (429)
-  - `TMSValidationError` (400/422)
-  - `TMSServerError` (5xx)
-  - `TMSTimeoutError` / `TMSNetworkError`
-- Safe logging (never logs `api_key`, headers, or customer PII)
+**Status: built, and checked against the live sandbox** (last on 2026-12-24). All three reads and all five writes work. Evidence and open questions: [tms_api_discovery.md](../../../../docs/tms_api_discovery.md). Request and response shapes: [tms_api_contract.md](../../../../docs/tms_api_contract.md). Do not add an endpoint that is not in the contract.
 
-No domain endpoint methods are implemented in Day 1 yet; the active sandbox contract (`https://d2fx6o52qv8n2b.cloudfront.net/`, `Authorization: Bearer <key>`, and all 11 endpoints) is now documented in `docs/tms_api_discovery.md`.
+| File | Purpose |
+|---|---|
+| `client.py` | `TMSClient`: endpoint methods, authentication, typed errors |
+| `rate_limiter.py` | One limiter per API key, shared by all clients in the process |
+| `retry.py` | Limited retries with exponential backoff and jitter |
 
-## Day 3 Implementation Plan
-Using the verified contract in `docs/tms_api_discovery.md`:
-1. Provision a sandbox key via `POST /v1/sandbox/tenants` and set `TMS_BASE_URL` + `TMS_API_KEY` in `.env`.
-2. Add rate-limiting (token bucket honoring 30 req/min per key, respecting `429` + `Retry-After`) and exponential backoff with jitter for flaky `5xx` errors.
-3. Implement verified typed methods (with `Idempotency-Key` persisted in `tms_operations` before mutating calls):
-   - `GET /v1/ndr` (paginated polling, `next_page` null at end)
-   - `GET /v1/shipments/{awb}`
-   - `GET /v1/pincodes/{pincode}`
-   - `POST /v1/shipments/{awb}/reattempt` (today..+3 days IST, no Sunday)
-   - `POST /v1/shipments/{awb}/address`
-   - `POST /v1/shipments/{awb}/payment-mode` (`{"mode": "prepaid"}`)
-   - `POST /v1/shipments/{awb}/rto`
-   - `POST /v1/shipments/{awb}/opt-out`
+## Methods
+
+| Method | Endpoint |
+|---|---|
+| `fetch_ndr_events`, `fetch_all_open_ndr_events` | `GET /v1/ndr` |
+| `get_shipment` | `GET /v1/shipments/{awb}` |
+| `check_pincode` | `GET /v1/pincodes/{pincode}` |
+| `schedule_reattempt` | `POST /v1/shipments/{awb}/reattempt` |
+| `update_address` | `POST /v1/shipments/{awb}/address` |
+| `switch_to_prepaid` | `POST /v1/shipments/{awb}/payment-mode` |
+| `mark_rto` | `POST /v1/shipments/{awb}/rto` |
+| `opt_out` | `POST /v1/shipments/{awb}/opt-out` |
+
+Every method accepts `api_key`, which replaces the configured key for that call only.
+
+## Behaviour
+
+- **Rate limit:** 28 requests a minute per key by default and never more than 29, as the TMS allows 30. Retries count too. A `429` with `Retry-After` pauses that key. The limit is per process, so API and worker processes each have their own.
+- **Retries:** `429`, `5xx`, timeouts and network errors, up to `TMS_MAX_RETRIES` (3).
+- **Idempotency:** every write needs an `idempotency_key` and is refused without one. Retries send the same key.
+- **Privacy:** API keys, headers and request bodies are never logged.
+
+The client only sends requests. `app/services/resolution.py` checks dates and pincodes, creates the idempotency keys, saves each write in `tms_operations`, and reads the shipment back when a result is unclear. Use it for writes instead of calling the client directly.
+
+## Errors
+
+| Error | When |
+|---|---|
+| `TMSConfigurationError` | No base URL, or an empty or invalid key |
+| `TMSAuthenticationError` | `401`, `403` |
+| `TMSNotFoundError` | `404` |
+| `TMSValidationError` | `400`, `422`, or a response that cannot be read |
+| `TMSRateLimitError` | `429`, after retries |
+| `TMSServerError` | `5xx`, after retries |
+| `TMSTimeoutError`, `TMSNetworkError` | No response, after retries |
+
+## Tests
+
+```powershell
+backend\.venv\Scripts\pytest.exe -q backend\tests
+```
+
+The tests use a simulated TMS and need no key.
