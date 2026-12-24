@@ -173,6 +173,12 @@ def parse_timestamp(raw: str | None) -> datetime:
     return parsed.astimezone(IST) if parsed.tzinfo else parsed.replace(tzinfo=IST)
 
 
+def _chosen_language(state: AgentState) -> Language | None:
+    """Return the language the customer picked for the latest message that has one."""
+    chosen = [m["language"] for m in _new_customer_messages(state) if m.get("language")]
+    return Language(chosen[-1]) if chosen else None
+
+
 def _message_time(state: AgentState) -> datetime:
     """IST time of the latest customer message, or now if it has no timestamp."""
     messages = _new_customer_messages(state)
@@ -356,7 +362,11 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
     except Exception as exc:  # provider errors, refusals and invalid output all get a safe reply
         # Type only: provider and validation messages can contain customer text.
         logger.warning("llm_extract failed: %s", type(exc).__name__)
-        return {"last_error": f"llm_extract:{type(exc).__name__}", "outcome": None}
+        return {
+            "last_error": f"llm_extract:{type(exc).__name__}",
+            "outcome": None,
+            "language": _chosen_language(state) or state.get("language"),
+        }
 
     declined_return = state.get("missing_fields") == [RETURN_CONFIRMATION] and _NO_RE.match(text)
     if pending and intent in (Intent.OTHER, Intent.LANDMARK) and not declined_return:
@@ -371,7 +381,7 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
 
     return {
         "intent": intent,
-        "language": _resolve_language(text, language, state.get("language")),
+        "language": _chosen_language(state) or _resolve_language(text, language, state.get("language")),
         "entities": merged,
         "outcome": None,
         "status": "in_progress",

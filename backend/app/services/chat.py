@@ -19,15 +19,17 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.agent.graph import compile_agent_graph
 from app.agent.nodes import ExecuteFn, LLMCallable, openai_llm
+from app.agent.prompts import build_opening_message
 from app.agent.schemas import ActionType, BrandConfig, Language, ProposedAction
 from app.agent.state import AgentMessage, AgentState
 from app.core.exceptions import AppError, ResourceNotFoundError
 from app.integrations.tms.client import TMSClient, TMSClientError
 from app.services.agent_runner import make_execute, make_load, make_save
+from app.services.operations import read_tms_fields
 from app.services.resolution import ResolutionResult
 from app.services.timeline import COLLECTION as TIMELINE
 from app.services.timeline import TimelineStage, record_stage
-from app.workers.reminders import EnqueueFn, cancel_reminder, schedule_reminder
+from app.workers.reminders import EnqueueFn, block_reason, cancel_reminder, schedule_reminder
 
 logger = logging.getLogger(__name__)
 
@@ -79,12 +81,14 @@ async def get_conversation(database: AsyncDatabase, awb: str) -> dict[str, Any] 
     return await database["conversations"].find_one({"awb": awb}, sort=[("created_at", DESCENDING)])
 
 
-async def ensure_conversation(database: AsyncDatabase, awb: str) -> dict[str, Any]:
-    """Return the shipment's conversation, creating one for an unseen AWB."""
-    if conversation := await get_conversation(database, awb):
+async def ensure_conversation(
+    database: AsyncDatabase, awb: str, conversation_id: str | None = None
+) -> dict[str, Any]:
+    """Return the shipment's latest conversation, or the given one. Creates it if missing."""
+    if not conversation_id and (conversation := await get_conversation(database, awb)):
         return conversation
     now = _now()
-    conversation_id = f"conv-{awb}"  # fixed, so two first messages share one conversation
+    conversation_id = conversation_id or f"conv-{awb}"  # fixed, so two first messages share one
     try:
         await database["conversations"].insert_one(
             {
@@ -112,11 +116,19 @@ async def _lookup_shipment(tms_client: TMSClient, awb: str, api_key: str | None)
     except (TMSClientError, TimeoutError) as exc:
         logger.info("no TMS details for a new shipment: %s", type(exc).__name__)
         return {}
-    # The response shape is not verified yet, so only plain, expected fields are copied.
+    # Only these fields are copied, so the customer's name, phone and street address are not.
     nested = body.get("shipment") or body.get("data")
     source = nested if isinstance(nested, dict) else body
-    wanted = ("brand_id", "status", "payment_mode", "city", "pincode", "reason_code")
-    return {field: str(source[field]) for field in wanted if isinstance(source.get(field), (str, int))}
+    fields = {**read_tms_fields(source), "status": source.get("status")}
+    wanted = (
+        "brand_id", "brand_name", "status", "payment_mode", "city", "pincode", "preferred_language", "reason_code",
+    )
+    details: dict[str, Any] = {
+        name: str(fields[name]) for name in wanted if isinstance(fields.get(name), (str, int))
+    }
+    if isinstance(fields.get("cod_amount"), (int, float)):
+        details["cod_amount"] = fields["cod_amount"]
+    return details
 
 
 async def ensure_shipment(
@@ -208,12 +220,13 @@ async def accept_customer_message(
     *,
     language: Language | None = None,
     timestamp: datetime | None = None,
+    conversation_id: str | None = None,
 ) -> tuple[str, str]:
     """Store a message and cancel the reminder. Returns (message_id, turn status).
 
     Call `run_agent_turn` afterwards, also during takeover: it stays silent but honours STOP.
     """
-    conversation = await ensure_conversation(database, awb)
+    conversation = await ensure_conversation(database, awb, conversation_id)
     conversation_id, now = conversation["conversation_id"], _now()
     message_id = str(ObjectId())  # increases within a process, which settles equal timestamps
     await database["messages"].insert_one(
@@ -295,6 +308,7 @@ async def _run_locked(
     conversation: dict[str, Any],
     llm: LLMCallable,
     api_key: str | None,
+    tenant_id: str | None,
 ) -> AgentState | None:
     awb, conversation_id = conversation["awb"], conversation["conversation_id"]
     pending = await _pending_messages(database, conversation_id)
@@ -312,10 +326,14 @@ async def _run_locked(
     if not await database[TIMELINE].find_one({"awb": awb, "stage": TimelineStage.CONTACTED.value}):
         await _record(database, conversation, TimelineStage.CONTACTED, channel="chat")
 
-    messages: list[AgentMessage] = [
-        {"id": m["_id"], "role": "customer", "content": m["content"], "timestamp": m["sent_at"]}
-        for m in pending
-    ]
+    messages: list[AgentMessage] = []
+    for m in pending:
+        message: AgentMessage = {
+            "id": m["_id"], "role": "customer", "content": m["content"], "timestamp": m["sent_at"]
+        }
+        if m.get("language"):  # chosen by the customer, so the agent must not override it
+            message["language"] = Language(m["language"])
+        messages.append(message)
     state: AgentState = {
         "conversation_id": conversation_id,
         "awb": awb,
@@ -323,12 +341,13 @@ async def _run_locked(
         "messages": messages,
         "opted_out": bool(shipment.get("opted_out")),  # an opt-out covers every conversation
     }
-    if hint := next((m["language"] for m in reversed(pending) if m.get("language")), None):
-        state["language"] = Language(hint)
 
     tracked: list[ActionType] = []
     execute = _tracked_execute(
-        database, conversation, make_execute(database, tms_client, api_key=api_key), tracked
+        database,
+        conversation,
+        make_execute(database, tms_client, api_key=api_key, tenant_id=tenant_id),
+        tracked,
     )
     graph = compile_agent_graph(llm, make_load(database), make_save(database), execute)
     result: AgentState = await graph.ainvoke(state)
@@ -389,24 +408,27 @@ async def run_agent_turn(
     llm: LLMCallable = openai_llm,
     api_key: str | None = None,
     enqueue_reminder: EnqueueFn | None = None,
+    conversation_id: str | None = None,
+    tenant_id: str | None = None,
+    remind: bool = True,
 ) -> AgentState | None:
     """Answer every stored message that has no turn yet, as one turn.
 
     Returns None when an earlier turn already covered them. After an error the messages
     stay unprocessed and are included in the next turn.
     """
-    conversation_id = (await ensure_conversation(database, awb))["conversation_id"]
+    conversation_id = (await ensure_conversation(database, awb, conversation_id))["conversation_id"]
     async with _lock_for(conversation_id):
         # Read again: the previous turn may have changed it while this one waited.
         conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
         try:
-            result = await _run_locked(database, tms_client, conversation, llm, api_key)
+            result = await _run_locked(database, tms_client, conversation, llm, api_key, tenant_id)
         except Exception as exc:
             await _finish_turn(database, conversation_id, error=type(exc).__name__)
             raise
         await _finish_turn(database, conversation_id)
     # Outside the lock, because an unreachable broker can take a while to fail.
-    if result and _expects_answer(result):
+    if remind and result and _expects_answer(result):
         await _schedule_reminder(database, conversation, enqueue_reminder)
     return result
 
@@ -417,6 +439,106 @@ async def run_agent_turn_in_background(database: AsyncDatabase, tms_client: TMSC
         await run_agent_turn(database, tms_client, awb)
     except Exception as exc:
         logger.error("agent turn failed: %s", type(exc).__name__)
+
+
+# --- Opening message ---------------------------------------------------------
+
+
+def _cod_amount(shipment: dict[str, Any]) -> float | None:
+    mode = str(shipment.get("payment_mode") or "").casefold().replace("_", " ")
+    try:
+        amount = float(shipment.get("cod_amount") or 0)
+    except (TypeError, ValueError):
+        return None
+    return amount if mode in ("cod", "cash on delivery") and amount > 0 else None
+
+
+def _opening_language(shipment: dict[str, Any], brand: BrandConfig) -> Language:
+    try:
+        language = Language(str(shipment.get("preferred_language") or "en").casefold())
+    except ValueError:
+        language = Language.EN
+    return language if not brand.languages or language in brand.languages else brand.languages[0]
+
+
+async def start_outreach(
+    database: AsyncDatabase,
+    tms_client: TMSClient,
+    awb: str,
+    *,
+    api_key: str | None = None,
+    conversation_id: str | None = None,
+) -> bool:
+    """Send the first message of an empty chat. Returns False if nothing was sent.
+
+    Safe to call again: a chat with any message, or one that may not be contacted, is left alone.
+    Call `schedule_outreach_reminder` after True.
+    """
+    conversation_id = (await ensure_conversation(database, awb, conversation_id))["conversation_id"]
+    async with _lock_for(conversation_id):
+        shipment, created = await ensure_shipment(database, tms_client, awb, api_key)
+        conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
+        if created:
+            await _record(database, conversation, TimelineStage.NDR_RECEIVED, source="chat")
+        if shipment.get("opted_out") or shipment.get("status") in ("resolved", "delivered"):
+            return False
+        if block_reason(conversation):
+            return False
+        # Read last, because the shipment lookup can take a few seconds.
+        if await database["messages"].find_one({"conversation_id": conversation_id}):
+            return False
+
+        brand = await load_brand_config(database, shipment.get("brand_id"))
+        language = _opening_language(shipment, brand)
+        content = build_opening_message(
+            language,
+            brand=shipment.get("brand_name") or brand.name,
+            awb=awb,
+            reason_code=shipment.get("reason_code") or (shipment.get("metadata") or {}).get("reason_code"),
+            cod_amount=_cod_amount(shipment),
+        )
+        now, message_id = _now(), f"{conversation_id}:opening"
+        try:
+            await database["messages"].insert_one(
+                {
+                    "_id": message_id,  # fixed, so MongoDB refuses a second opening
+                    "conversation_id": conversation_id,
+                    "awb": awb,
+                    "role": "assistant",
+                    "content": content,
+                    "language": language.value,
+                    "channel": "web_whatsapp",
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            )
+        except DuplicateKeyError:
+            return False
+        # The agent sees its own first message when the customer answers.
+        entry = {"id": message_id, "role": "assistant", "content": content, "timestamp": now.isoformat()}
+        await database["agent_states"].update_one(
+            {"_id": conversation_id},
+            {
+                "$setOnInsert": {
+                    "conversation_id": conversation_id,
+                    "state_snapshot": {"messages": [entry], "language": language.value},
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            },
+            upsert=True,
+        )
+        await database["conversations"].update_one(
+            {"conversation_id": conversation_id}, {"$set": {"language": language.value, "updated_at": now}}
+        )
+        await _record(database, conversation, TimelineStage.CONTACTED, channel="chat", reason="opening_message")
+    return True
+
+
+async def schedule_outreach_reminder(database: AsyncDatabase, awb: str) -> None:
+    """Schedule the reminder for an unanswered opening message."""
+    if conversation := await get_conversation(database, awb):
+        await _schedule_reminder(database, conversation, None)
 
 
 # --- Operators and history ---------------------------------------------------

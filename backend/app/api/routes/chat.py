@@ -13,7 +13,13 @@ from app.api.dependencies import Database, Scope, get_scoped_shipment
 from app.core.config import get_settings
 from app.core.exceptions import DatabaseUnavailableError
 from app.integrations.tms.client import TMSClient
-from app.services.chat import accept_customer_message, get_history, run_agent_turn_in_background
+from app.services.chat import (
+    accept_customer_message,
+    get_history,
+    run_agent_turn_in_background,
+    schedule_outreach_reminder,
+    start_outreach,
+)
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
@@ -23,7 +29,7 @@ Awb = Annotated[str, Path(pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 
 class CustomerMessage(BaseModel):
     content: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
-    language: Language | None = None
+    language: Language | None = Field(default=None, description="Chosen by the customer. Omit to detect it.")
     timestamp: datetime | None = Field(default=None, description="When it was sent. No offset means IST.")
 
 
@@ -82,6 +88,26 @@ async def post_message(
         raise DatabaseUnavailableError(f"Failed to save message: {type(exc).__name__}") from exc
     background.add_task(run_agent_turn_in_background, database, tms_client, awb)
     return MessageAccepted(message_id=message_id, status=turn)
+
+
+@router.post("/{awb}/start", summary="Send the opening message of an empty chat")
+async def start_chat(
+    awb: Awb,
+    background: BackgroundTasks,
+    database: Database,
+    scope: Scope,
+    tms_client: Annotated[TMSClient, Depends(get_tms_client)],
+) -> ChatHistory:
+    """Return the chat, after writing the first message if it was empty. Safe to repeat."""
+    try:
+        if scope.query:
+            await get_scoped_shipment(database, awb, scope)
+        if await start_outreach(database, tms_client, awb):
+            # In the background, because an unreachable Redis can take a while to fail.
+            background.add_task(schedule_outreach_reminder, database, awb)
+        return ChatHistory.model_validate(await get_history(database, awb))
+    except PyMongoError as exc:
+        raise DatabaseUnavailableError(f"Failed to start chat: {type(exc).__name__}") from exc
 
 
 @router.get("/{awb}/history", summary="Get the chat, turn status and extracted details")

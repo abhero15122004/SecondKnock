@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
-import { ExternalLink, Send, Truck } from "lucide-react";
+import { ExternalLink, MessageCircle, Send, Truck } from "lucide-react";
 import { AwbPicker } from "../components/AwbPicker";
 import { Banner, Card, Empty, inputClass } from "../components/ui";
 import {
@@ -8,6 +8,7 @@ import {
   fetchChatHistory,
   getErrorMessage,
   sendChatMessage,
+  startChatOutreach,
   type ChatMessage,
   type Language,
   type TurnStatus,
@@ -24,6 +25,10 @@ const SUGGESTIONS: Record<Language, string[]> = {
   hinglish: ["Kal shaam ko bhej dena", "Mera address galat hai", "Online payment karna hai"],
   ta: ["நாளை மாலை டெலிவரி செய்யுங்கள்", "என் முகவரி தவறு", "ஆன்லைனில் பணம் செலுத்த வேண்டும்"],
 };
+
+function isLanguage(value: string | null): value is Language {
+  return value !== null && value in SUGGESTIONS;
+}
 
 const STATUS_TEXT: Record<TurnStatus, string> = {
   processing: "typing...",
@@ -66,6 +71,9 @@ function ChatWindow({ awb }: { awb: string }) {
   const [language, setLanguage] = useState<Language | "">("");
   const [pending, setPending] = useState<PendingMessage[]>([]);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [startError, setStartError] = useState<string | null>(null);
+  const autoStarted = useRef(false);
   const nextKey = useRef(0);
   const scroller = useRef<HTMLDivElement>(null);
 
@@ -79,9 +87,33 @@ function ChatWindow({ awb }: { awb: string }) {
   const stored = new Set(messages.map((message) => message.message_id));
   // A sent message is shown at once and replaced when the history contains it.
   const unsynced = pending.filter((item) => !item.messageId || !stored.has(item.messageId));
+  // With "Auto language", follow the chat. Its first message is in the shipment's preferred language.
+  const chatLanguage = messages.map((message) => message.language).filter(isLanguage).pop();
+  const suggestionLanguage: Language = language || chatLanguage || "en";
   const status = data?.turn_status ?? "idle";
   const blocked = status === "opted_out" || status === "human_takeover";
-  const typing = !blocked && (status === "processing" || unsynced.length > 0);
+  const typing = starting || (!blocked && (status === "processing" || unsynced.length > 0));
+  const empty = data !== null && messages.length === 0 && unsynced.length === 0;
+
+  const start = useCallback(async () => {
+    setStarting(true);
+    setStartError(null);
+    try {
+      await startChatOutreach(awb);
+      await refresh();
+    } catch (caught) {
+      setStartError(getErrorMessage(caught));
+    } finally {
+      setStarting(false);
+    }
+  }, [awb, refresh]);
+
+  // The agent speaks first, once per opened chat. The button below allows another try.
+  useEffect(() => {
+    if (!empty || blocked || autoStarted.current) return;
+    autoStarted.current = true;
+    void start();
+  }, [empty, blocked, start]);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
@@ -146,10 +178,19 @@ function ChatWindow({ awb }: { awb: string }) {
       <div ref={scroller} className="flex-1 space-y-1.5 overflow-y-auto bg-[#efeae2] px-4 py-4">
         {error ? <Banner tone="error">{getErrorMessage(error)}</Banner> : null}
         {!data && !error && <p className="py-8 text-center text-sm text-slate-500">Loading chat...</p>}
-        {data && messages.length === 0 && unsynced.length === 0 && (
-          <p className="mx-auto w-fit rounded-lg bg-white/80 px-3 py-2 text-center text-xs text-slate-600">
-            No messages yet. Write in English, हिन्दी, Hinglish or தமிழ்.
-          </p>
+        {empty && !starting && (
+          <div className="mx-auto w-fit space-y-2 rounded-lg bg-white/80 px-4 py-3 text-center text-xs text-slate-600">
+            <p>No messages yet. Write in English, हिन्दी, Hinglish or தமிழ்.</p>
+            {!blocked && (
+              <button
+                type="button"
+                onClick={() => void start()}
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-3 py-1.5 font-medium text-white hover:bg-emerald-700"
+              >
+                <MessageCircle className="h-3.5 w-3.5" /> Start outreach
+              </button>
+            )}
+          </div>
         )}
         {messages.map((message, index) => {
           const day = formatDay(message.timestamp);
@@ -183,10 +224,11 @@ function ChatWindow({ awb }: { awb: string }) {
             The last message got no reply ({data.turn_error}). It will be answered with your next message.
           </Banner>
         )}
+        {startError && empty && <Banner tone="error">The first message was not sent. {startError}</Banner>}
         {sendError && <Banner tone="error">Message not sent. {sendError}</Banner>}
         {!blocked && (
           <div className="flex gap-2 overflow-x-auto pb-1">
-            {[...SUGGESTIONS[language || "en"], "STOP"].map((text) => (
+            {[...SUGGESTIONS[suggestionLanguage], "STOP"].map((text) => (
               <button
                 key={text}
                 type="button"

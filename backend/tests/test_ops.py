@@ -221,6 +221,57 @@ async def test_sync_imports_unseen_reasons_once(api, db, tms) -> None:
     assert not any(pii in str(dict(db)) + str([c.docs for c in db.values()]) for pii in ("9876543210", "Ravi"))
 
 
+NESTED_EVENT = {
+    "ndr_id": "N1",
+    "awb": "A1",
+    "brand": "Acme Shoes",
+    "reason_code": "CUSTOMER_UNAVAILABLE",
+    "courier_remark": "called 9876543210",
+    "customer": {"name": "Ravi Kumar", "phone": "+91 98765 43210", "preferred_language": "ta"},
+    "address": {"line1": "12 lotus villa", "landmark": "Old Temple", "city": "Chennai", "pincode": 600001},
+}
+
+
+@pytest.mark.asyncio
+async def test_sync_reads_nested_tms_events_without_private_data(api, db, tms) -> None:
+    tms.fetch_ndr_events.return_value = {"events": [NESTED_EVENT], "next_page": None}
+    assert (await api.post("/api/ops/sync-ndr")).json()["created"] == 1
+
+    saved = db["shipments"].docs[0]
+    assert {name: saved[name] for name in ("brand_id", "brand_name", "preferred_language", "city", "pincode")} == {
+        "brand_id": "acme-shoes", "brand_name": "Acme Shoes", "preferred_language": "ta",
+        "city": "Chennai", "pincode": "600001",
+    }
+    event = db["ndr_events"].docs[0]
+    assert (event["brand_id"], event["brand_name"]) == ("acme-shoes", "Acme Shoes")
+    assert (await api.get("/api/metrics")).json()["languages"] == [{"name": "ta", "value": 1}]
+
+    stored = str([collection.docs for collection in db.values()])
+    for private in ("Ravi", "98765", "43210", "lotus", "Temple"):
+        assert private not in stored
+
+
+@pytest.mark.asyncio
+async def test_nested_brand_works_with_scope(api, db, tms) -> None:
+    tms.fetch_ndr_events.return_value = {"events": [NESTED_EVENT], "next_page": None}
+    other = (await api.post("/api/ops/sync-ndr", headers=B1)).json()
+    assert other["out_of_scope"] == 1 and db["shipments"].docs == []
+    own = (await api.post("/api/ops/sync-ndr", headers={"X-Brand-Id": "acme-shoes"})).json()
+    assert own["created"] == 1
+
+
+@pytest.mark.asyncio
+async def test_nested_values_win_and_flat_ones_fill_gaps(api, db, tms) -> None:
+    event = {"ndr_id": "N1", "awb": "A1", "brand": "Acme", "brand_id": "B1", "brand_name": "Acme India",
+             "customer": {"preferred_language": "hi"}, "preferred_language": "en",
+             "address": None, "city": "Pune", "pincode": "411001"}
+    tms.fetch_ndr_events.return_value = {"events": [event], "next_page": None}
+    await api.post("/api/ops/sync-ndr")
+    saved = db["shipments"].docs[0]
+    assert (saved["brand_id"], saved["brand_name"], saved["preferred_language"]) == ("B1", "Acme India", "hi")
+    assert (saved["city"], saved["pincode"]) == ("Pune", "411001")
+
+
 @pytest.mark.asyncio
 async def test_sync_stops_at_max_pages_and_respects_scope(api, db, tms) -> None:
     tms.fetch_ndr_events.side_effect = lambda **q: {

@@ -255,6 +255,14 @@ export async function sendChatMessage(
   return data;
 }
 
+/** Let the agent send the first message. Does nothing when the chat already has messages. */
+export async function startChatOutreach(awb: string): Promise<ChatHistory> {
+  const { data } = await apiClient.post<ChatHistory>(`/api/chat/${pathPart(awb)}/start`, null, {
+    timeout: 30000, // an AWB that is new to the system is looked up in the TMS first
+  });
+  return data;
+}
+
 export async function fetchChatHistory(awb: string): Promise<ChatHistory> {
   const { data } = await apiClient.get<ChatHistory>(`/api/chat/${pathPart(awb)}/history`);
   return data;

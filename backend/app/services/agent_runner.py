@@ -21,7 +21,11 @@ _CONVERSATION_STATUS = {"pending": "open", "in_progress": "open"}
 
 
 def make_execute(
-    database: AsyncDatabase, tms_client: TMSClient, *, api_key: str | None = None
+    database: AsyncDatabase,
+    tms_client: TMSClient,
+    *,
+    api_key: str | None = None,
+    tenant_id: str | None = None,
 ) -> ExecuteFn:
     async def execute(awb: str, conversation_id: str, proposed: ProposedAction) -> ResolutionResult:
         async def attempt() -> ResolutionResult:
@@ -32,6 +36,7 @@ def make_execute(
                 proposed.action,
                 build_payload(proposed),
                 conversation_id=conversation_id,
+                tenant_id=tenant_id,
                 api_key=api_key,
             )
 

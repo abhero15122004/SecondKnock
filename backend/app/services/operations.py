@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
@@ -38,18 +39,45 @@ def _event_id(event: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-async def _save_event(database: AsyncDatabase, event: dict[str, Any]) -> bool:
+def _nested(event: dict[str, Any], group: str, name: str) -> str | None:
+    """Return event[group][name], or the flat event[name], as text."""
+    parent = event.get(group)
+    value = parent.get(name) if isinstance(parent, dict) else None
+    value = value or event.get(name)
+    return str(value).strip() or None if isinstance(value, (str, int)) else None
+
+
+def read_tms_fields(record: dict[str, Any]) -> dict[str, Any]:
+    """Return the fields to store from a TMS NDR event or shipment, nested or flat.
+
+    Nested values are picked one by one, so the customer's name, phone and street
+    address are never copied.
+    """
+    fields = {name: record[name] for name in {*_EVENT_FIELDS, *_SHIPMENT_FIELDS} if record.get(name) is not None}
+    if fields.get("courier_remark"):
+        fields["courier_remark"] = safe_metadata(fields["courier_remark"])
+    if isinstance(brand := record.get("brand"), str) and brand.strip():
+        fields.setdefault("brand_name", brand.strip())
+        # "Acme Shoes" -> "acme-shoes", which also works in /api/brands/{brand_id}
+        if slug := re.sub(r"[\W_]+", "-", brand.casefold()).strip("-"):
+            fields.setdefault("brand_id", slug)
+    found = {
+        "preferred_language": _nested(record, "customer", "preferred_language") or record.get("language"),
+        "city": _nested(record, "address", "city"),
+        "pincode": _nested(record, "address", "pincode"),
+    }
+    return fields | {name: value for name, value in found.items() if value}
+
+
+async def save_event(database: AsyncDatabase, event: dict[str, Any]) -> bool:
     """Upsert one event and its shipment. Returns True when the event is new."""
+    fields = read_tms_fields(event)
     now, awb, event_id = datetime.now(timezone.utc), str(event["awb"]).strip(), _event_id(event)
     saved = await database["ndr_events"].update_one(
         {"ndr_event_id": event_id},
         {
             "$set": {
-                **{
-                    name: safe_metadata(event[name]) if name == "courier_remark" else event[name]
-                    for name in _EVENT_FIELDS
-                    if event.get(name) is not None
-                },
+                **{name: fields[name] for name in _EVENT_FIELDS if name in fields},
                 "awb": awb,
                 "source": "tms_poll",
                 "raw_payload": safe_metadata(event),  # names, phones and addresses are masked
@@ -60,14 +88,28 @@ async def _save_event(database: AsyncDatabase, event: dict[str, Any]) -> bool:
         upsert=True,
     )
     is_new = saved.upserted_id is not None
+    await save_shipment(database, awb, fields, reopen=is_new)
+    if is_new:
+        await record_stage(
+            database,
+            awb,
+            TimelineStage.NDR_RECEIVED,
+            metadata={"source": "tms_poll", "reason_code": event.get("reason_code"),
+                      "attempt_no": event.get("attempt_no")},
+        )
+    return is_new
 
-    changes = {name: event[name] for name in _SHIPMENT_FIELDS if event.get(name) is not None}
-    if language := event.get("language"):
-        changes.setdefault("preferred_language", language)
+
+async def save_shipment(
+    database: AsyncDatabase, awb: str, fields: dict[str, Any], *, reopen: bool
+) -> None:
+    """Upsert a shipment from `read_tms_fields`. `reopen` makes a resolved one pending again."""
+    now = datetime.now(timezone.utc)
+    changes = {name: fields[name] for name in _SHIPMENT_FIELDS if name in fields}
     defaults: dict[str, Any] = {"opted_out": False, "created_at": now}
     current = await database["shipments"].find_one({"awb": awb})
-    if is_new and (current or {}).get("status") == "resolved":
-        changes["status"] = "pending"  # a fresh failure reopens a finished shipment
+    if reopen and (current or {}).get("status") == "resolved":
+        changes["status"] = "pending"
     else:
         defaults["status"] = "pending"
     await database["shipments"].update_one(
@@ -78,15 +120,6 @@ async def _save_event(database: AsyncDatabase, event: dict[str, Any]) -> bool:
         },
         upsert=True,
     )
-    if is_new:
-        await record_stage(
-            database,
-            awb,
-            TimelineStage.NDR_RECEIVED,
-            metadata={"source": "tms_poll", "reason_code": event.get("reason_code"),
-                      "attempt_no": event.get("attempt_no")},
-        )
-    return is_new
 
 
 async def sync_ndr_events(
@@ -109,10 +142,10 @@ async def sync_ndr_events(
             counts["fetched"] += 1
             if not isinstance(event, dict) or not str(event.get("awb") or "").strip():
                 counts["invalid"] += 1
-            elif any(event.get(name) != value for name, value in scope.items()):
+            elif any(read_tms_fields(event).get(name) != value for name, value in scope.items()):
                 counts["out_of_scope"] += 1
             else:
-                counts["created" if await _save_event(database, event) else "updated"] += 1
+                counts["created" if await save_event(database, event) else "updated"] += 1
         next_page = following if following is None or following > next_page else None
         if next_page is None:
             break

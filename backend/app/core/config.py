@@ -37,6 +37,8 @@ class Settings(BaseSettings):
 
     # Shared key for /api routes; may be empty only in local environments
     app_api_key: str = ""
+    # Opens /api/eval/* without the app key, for automated grading only
+    enable_eval_hooks: bool = False
 
     # CORS (comma-separated string parsed via property)
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"

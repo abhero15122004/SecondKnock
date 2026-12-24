@@ -83,6 +83,27 @@ async def test_unseen_awb_copies_known_tms_fields_once(unseen) -> None:
 
 
 @pytest.mark.asyncio
+async def test_unseen_awb_reads_nested_tms_shipment(unseen) -> None:
+    unseen.db["brands"].docs.append(
+        {"brand_id": "acme-shoes", "name": "Acme Shoes", "allowed_actions": ["rto"]}
+    )
+    unseen.tms.get_shipment.return_value = {
+        "awb": "A1", "brand": "Acme Shoes", "status": "undelivered",
+        "customer": {"name": "Ravi Kumar", "phone": "9876543210"},
+        "address": {"line1": "12 lotus villa", "city": "Chennai", "pincode": "600001"},
+    }
+    result = await unseen.say("tomorrow evening", **RESCHEDULE)
+    shipment = unseen.db["shipments"].docs[0]
+    assert {name: shipment[name] for name in ("brand_id", "brand_name", "city", "pincode")} == {
+        "brand_id": "acme-shoes", "brand_name": "Acme Shoes", "city": "Chennai", "pincode": "600001",
+    }
+    # The brand's own limits apply from the first message.
+    assert result["brand_config"].name == "Acme Shoes" and unseen.writes == []
+    stored = str([collection.docs for collection in unseen.db.values()])
+    assert not any(private in stored for private in ("Ravi", "9876543210", "lotus"))
+
+
+@pytest.mark.asyncio
 async def test_slow_tms_lookup_does_not_hold_the_chat(unseen, monkeypatch) -> None:
     async def never(*args, **kwargs):
         await asyncio.sleep(60)

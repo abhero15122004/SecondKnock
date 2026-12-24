@@ -199,14 +199,19 @@ def _cached_result(action: ActionType, operation: dict[str, Any]) -> ResolutionR
 
 
 async def _latest_success(
-    operations: AsyncCollection, awb: str, action: ActionType
+    operations: AsyncCollection, awb: str, tenant_id: str | None, action: ActionType
 ) -> dict[str, Any] | None:
     """Return the shipment's last confirmed operation of this type.
 
     `sequence` counts them in order. Timestamps cannot, because two can be equal.
     """
     return await operations.find_one(
-        {"awb": awb, "operation_type": action.value, "status": OperationStatus.SUCCEEDED.value},
+        {
+            "awb": awb,
+            "tenant_id": tenant_id,  # None also matches a missing field
+            "operation_type": action.value,
+            "status": OperationStatus.SUCCEEDED.value,
+        },
         sort=[("sequence", DESCENDING), ("completed_at", DESCENDING)],
     )
 
@@ -218,6 +223,7 @@ def _sequence(operation: dict[str, Any] | None) -> int:
 async def _finish(
     operations: AsyncCollection,
     awb: str,
+    tenant_id: str | None,
     action: ActionType,
     key: str,
     status: OperationStatus,
@@ -231,7 +237,7 @@ async def _finish(
     query: dict[str, Any] = {"idempotency_key": key}
     changes: dict[str, Any] = {"status": status.value, "last_error": error, "updated_at": now}
     if status is OperationStatus.SUCCEEDED:
-        latest = await _latest_success(operations, awb, action)
+        latest = await _latest_success(operations, awb, tenant_id, action)
         changes |= {"sequence": _sequence(latest) + 1, "completed_at": now}
         changes |= {"metadata.tms_response": response, "reconciled": reconciled}
     else:
@@ -256,12 +262,17 @@ async def execute_tms_resolution(
     tenant_id: str | None = None,
     api_key: str | None = None,
 ) -> ResolutionResult:
-    """Apply an action in the TMS at most once and report whether it is confirmed."""
+    """Apply an action in the TMS at most once and report whether it is confirmed.
+
+    `tenant_id` separates TMS accounts that use the same AWB, so that one account's
+    finished operation is never taken for another's.
+    """
     if action_type not in REQUIRED_PAYLOAD:
         raise ValueError(f"{action_type.value} is not a TMS action")
     awb, payload = awb.strip(), _normalize(payload)
     operations = database["tms_operations"]
-    base_key = key = compute_idempotency_key(awb, action_type, payload)
+    keyed = {**payload, "tenant": tenant_id} if tenant_id else payload
+    base_key = key = compute_idempotency_key(awb, action_type, keyed)
 
     missing = [field for field in REQUIRED_PAYLOAD[action_type] if not payload.get(field)]
     if missing:  # nothing to send, so nothing is recorded
@@ -273,7 +284,7 @@ async def execute_tms_resolution(
         )
 
     existing = await operations.find_one({"idempotency_key": key})
-    latest = await _latest_success(operations, awb, action_type)
+    latest = await _latest_success(operations, awb, tenant_id, action_type)
     if latest and (latest.get("metadata") or {}).get("base_key") == base_key:
         return _cached_result(action_type, latest)
 
@@ -286,7 +297,7 @@ async def execute_tms_resolution(
     )
     if superseded:
         key = compute_idempotency_key(
-            awb, action_type, {**payload, "supersedes": latest["idempotency_key"]}
+            awb, action_type, {**keyed, "supersedes": latest["idempotency_key"]}
         )
         existing = await operations.find_one({"idempotency_key": key})
 
@@ -320,12 +331,12 @@ async def execute_tms_resolution(
                 shipment = await tms_client.get_shipment(awb, api_key=api_key)
             except TMSClientError as exc:
                 return await _finish(
-                    operations, awb, action_type, key, OperationStatus.UNKNOWN, error=f"reconcile:{exc.error_code}"
+                    operations, awb, tenant_id, action_type, key, OperationStatus.UNKNOWN, error=f"reconcile:{exc.error_code}"
                 )
             # After a supersede, history also holds the older identical request, so it proves nothing.
             if shipment_reflects(shipment, action_type, payload, include_history=not superseded):
                 return await _finish(
-                    operations, awb, action_type, key, OperationStatus.SUCCEEDED, response=shipment, reconciled=True
+                    operations, awb, tenant_id, action_type, key, OperationStatus.SUCCEEDED, response=shipment, reconciled=True
                 )
         await operations.update_one(
             {"idempotency_key": key, "status": {"$ne": OperationStatus.SUCCEEDED.value}},
@@ -338,16 +349,16 @@ async def execute_tms_resolution(
     try:
         if action_type is ActionType.ADDRESS_UPDATE:
             if error := await _pincode_error(tms_client, payload["pincode"], api_key):
-                return await _finish(operations, awb, action_type, key, OperationStatus.FAILED, error=error)
+                return await _finish(operations, awb, tenant_id, action_type, key, OperationStatus.FAILED, error=error)
         response = await _write(tms_client, awb, action_type, payload, key, api_key)
     except TMSClientError as exc:
         # An unreadable 2xx may have been applied, and a 409 may be the replay of an applied write.
         status_code = exc.status_code or 0
         unsure = exc.retryable or 200 <= status_code < 300 or status_code == 409
         status = OperationStatus.UNKNOWN if unsure else OperationStatus.FAILED
-        return await _finish(operations, awb, action_type, key, status, error=exc.error_code)
+        return await _finish(operations, awb, tenant_id, action_type, key, status, error=exc.error_code)
     except ValueError:  # the client refused the arguments before sending
         return await _finish(
-            operations, awb, action_type, key, OperationStatus.FAILED, error="invalid_payload"
+            operations, awb, tenant_id, action_type, key, OperationStatus.FAILED, error="invalid_payload"
         )
-    return await _finish(operations, awb, action_type, key, OperationStatus.SUCCEEDED, response=response)
+    return await _finish(operations, awb, tenant_id, action_type, key, OperationStatus.SUCCEEDED, response=response)

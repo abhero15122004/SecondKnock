@@ -3,6 +3,7 @@
 MongoDB is in memory, and the LLM, TMS and reminder queue are mocked.
 """
 
+import asyncio
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -13,11 +14,15 @@ import pytest
 from pymongo.errors import DuplicateKeyError
 
 from app.agent.nodes import Extraction
+from app.agent.prompts import FALLBACK_REPLIES, build_opening_message
+from app.agent.safety import guard_outbound_reply
+from app.agent.schemas import Language
 from app.api.routes.chat import get_tms_client
 from app.database.mongodb import mongo_manager
 from app.integrations.tms.client import TMSClient, TMSNotFoundError
 from app.main import app
 from app.services import chat as chat_service
+from app.workers.celery_app import celery_app
 from tests.test_ops import QueryCollection
 
 T0 = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
@@ -269,3 +274,122 @@ async def test_other_brands_cannot_read_or_change_anything(api, db) -> None:
         assert (await api.request(method, path, json=body, headers=OTHER)).status_code == status, path
     assert len(db["messages"].docs) == before and db["brands"].docs == []
     assert (await api.get("/api/shipments/A1", headers=ACME)).status_code == 200
+
+
+# --- Chosen language ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_chosen_language_is_not_overridden(api, db, monkeypatch) -> None:
+    async def says_hinglish(messages, schema=None):
+        if schema is None:
+            prompts.append(messages[0][1])
+            return "Okay."
+        return Extraction(language="hinglish", intent="other", entities={})
+
+    prompts: list[str] = []
+    monkeypatch.setattr(chat_service, "run_agent_turn", partial(chat_service.run_agent_turn, llm=says_hinglish))
+    await api.post("/api/chat/A1/message", json={"content": "ok ji", "language": "en"})
+    assert db["messages"].docs[-1]["language"] == "en" and "sentences in English." in prompts[-1]
+    # The choice covers that message only; without one, detection decides.
+    await api.post("/api/chat/A1/message", json={"content": "theek hai"})
+    assert db["messages"].docs[-1]["language"] == "hinglish" and "in Hinglish" in prompts[-1]
+
+
+@pytest.mark.asyncio
+async def test_chosen_language_is_used_when_the_llm_fails(api, db, monkeypatch) -> None:
+    failing = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(chat_service, "run_agent_turn", partial(chat_service.run_agent_turn, llm=failing))
+    await api.post("/api/chat/A1/message", json={"content": "hello", "language": "ta"})
+    assert db["messages"].docs[-1]["content"] == FALLBACK_REPLIES[Language.TA]
+
+
+# --- Opening message ---------------------------------------------------------
+
+
+@pytest.fixture
+def published(monkeypatch):
+    """Reminder tasks sent to Celery."""
+    tasks: list = []
+    monkeypatch.setattr(celery_app, "send_task", lambda name, **options: tasks.append(name))
+    return tasks
+
+
+@pytest.mark.asyncio
+async def test_start_sends_one_opening_message(api, db, published) -> None:
+    seed(db, "A1", preferred_language="hinglish", reason_code="WRONG_ADDRESS", payment_mode="COD", cod_amount=1499)
+    first = await api.post("/api/chat/A1/start")
+    assert first.status_code == 200
+    [message] = first.json()["messages"]
+    assert (message["role"], message["language"]) == ("agent", "hinglish")
+    for part in ("Acme", "A1", "Address adhoora", "₹1,499", "STOP"):
+        assert part in message["content"]
+
+    again = await asyncio.gather(*(api.post("/api/chat/A1/start") for _ in range(3)))
+    assert all(response.json()["messages"] == [message] for response in again)
+    assert [entry["stage"] for entry in db["shipment_timeline"].docs] == ["contacted"]
+    assert [reminder["status"] for reminder in db["reminders"].docs] == ["scheduled"]
+    assert published == ["reminders.send"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_first_starts_send_one_message(api, db, published) -> None:
+    await asyncio.gather(*(api.post("/api/chat/NEW-1/start") for _ in range(4)))
+    assert [m["role"] for m in db["messages"].docs] == ["assistant"]
+    assert "We could not deliver it." in db["messages"].docs[0]["content"]
+    assert published == ["reminders.send"]
+
+
+@pytest.mark.asyncio
+async def test_answer_to_the_opening_message(api, db, published) -> None:
+    seen = []
+
+    async def llm(messages, schema=None):
+        seen.append(messages)
+        return await fake_llm(messages, schema)
+
+    seed(db, "A1")
+    await api.post("/api/chat/A1/start")
+    with patch.object(chat_service, "run_agent_turn", partial(chat_service.run_agent_turn, llm=llm)):
+        await send(api, "tomorrow evening")
+    assert "address was incomplete" in seen[0][1][1]  # the agent knows what it asked
+    assert [m["role"] for m in db["messages"].docs] == ["assistant", "customer", "assistant"]
+    assert db["reminders"].docs[0]["status"] == "cancelled"
+    assert [entry["stage"] for entry in db["shipment_timeline"].docs].count("contacted") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "extra", [{"opted_out": True}, {"status": "resolved"}, {"status": "delivered"}]
+)
+async def test_start_respects_finished_and_opted_out_shipments(api, db, published, extra) -> None:
+    seed(db, "A1", **extra)
+    assert (await api.post("/api/chat/A1/start")).json()["messages"] == []
+    assert db["reminders"].docs == [] and published == []
+
+
+@pytest.mark.asyncio
+async def test_start_keeps_existing_chat_and_takeover(api, db, published) -> None:
+    await send(api, "hello")
+    before = len(db["messages"].docs)
+    assert len((await api.post("/api/chat/A1/start")).json()["messages"]) == before
+
+    seed(db, "A2")
+    await api.post("/api/shipments/A2/takeover", json={"active": True})
+    assert (await api.post("/api/chat/A2/start")).json()["messages"] == []
+    assert (await api.post("/api/chat/A2/start", headers=OTHER)).status_code == 404
+
+
+@pytest.mark.parametrize("language", list(Language))
+@pytest.mark.parametrize(
+    ("code", "differs"),
+    [("CUSTOMER_UNAVAILABLE", True), ("COD-not ready", True), ("Refused by customer", True),
+     ("FUTURE_DELIVERY", True), ("SOMETHING_NEW", False), (None, False)],
+)
+def test_opening_text_is_safe_in_every_language(language, code, differs) -> None:
+    def text(reason):
+        return build_opening_message(language, brand="Acme", awb="A1", reason_code=reason, cod_amount=99.5)
+
+    assert guard_outbound_reply(text(code))[0]
+    assert "₹99.50" in text(code) and "{" not in text(code)
+    assert (text(code) != text("OTHER")) is differs
