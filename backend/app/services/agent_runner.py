@@ -14,6 +14,7 @@ from app.services.resolution import (
     build_payload,
     execute_tms_resolution,
 )
+from app.services.opt_outs import record_opt_out
 from app.workers.reminders import auto_cancel_reminder
 
 # The conversations collection uses "open" for anything unfinished.
@@ -61,7 +62,9 @@ def make_load(database: AsyncDatabase) -> LoadFn:
     return load
 
 
-def make_save(database: AsyncDatabase) -> SaveFn:
+def make_save(database: AsyncDatabase, customer_key: str | None = None) -> SaveFn:
+    """Save a turn. With `customer_key`, a STOP also covers the customer's other shipments."""
+
     async def save(conversation_id: str, snapshot: dict[str, Any]) -> None:
         now = datetime.now(timezone.utc)
 
@@ -79,6 +82,8 @@ def make_save(database: AsyncDatabase) -> SaveFn:
         await database["conversations"].update_one(
             {"conversation_id": conversation_id}, {"$set": changes, "$setOnInsert": defaults}, upsert=True
         )
+        if snapshot["opted_out"] and customer_key:
+            await record_opt_out(database, customer_key, snapshot["awb"])
         await auto_cancel_reminder(database, conversation_id)
 
         for sequence, message in enumerate(snapshot["messages"]):

@@ -38,6 +38,8 @@ class AgentState(TypedDict, total=False):
     conversation_id: str
     awb: str
     brand_config: BrandConfig
+    known_city: str | None  # from the shipment, so the customer is not asked for it
+    known_pincode: str | None
     messages: list[AgentMessage]
     language: Language | None
     intent: Intent | None

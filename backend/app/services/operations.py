@@ -12,6 +12,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 from app.agent.schemas import ActionType
 from app.core.config import Settings
 from app.integrations.tms.client import TMSClient
+from app.services.opt_outs import customer_key, record_opt_out
 from app.services.timeline import COLLECTION as TIMELINE
 from app.services.timeline import TimelineStage, record_stage, safe_metadata
 
@@ -51,7 +52,7 @@ def read_tms_fields(record: dict[str, Any]) -> dict[str, Any]:
     """Return the fields to store from a TMS NDR event or shipment, nested or flat.
 
     Nested values are picked one by one, so the customer's name, phone and street
-    address are never copied.
+    address are never copied. The phone is kept only as a hash, for opt-outs.
     """
     fields = {name: record[name] for name in {*_EVENT_FIELDS, *_SHIPMENT_FIELDS} if record.get(name) is not None}
     if fields.get("courier_remark"):
@@ -65,6 +66,7 @@ def read_tms_fields(record: dict[str, Any]) -> dict[str, Any]:
         "preferred_language": _nested(record, "customer", "preferred_language") or record.get("language"),
         "city": _nested(record, "address", "city"),
         "pincode": _nested(record, "address", "pincode"),
+        "customer_key": customer_key(_nested(record, "customer", "phone") or record.get("customer_phone")),
     }
     return fields | {name: value for name, value in found.items() if value}
 
@@ -105,7 +107,7 @@ async def save_shipment(
 ) -> None:
     """Upsert a shipment from `read_tms_fields`. `reopen` makes a resolved one pending again."""
     now = datetime.now(timezone.utc)
-    changes = {name: fields[name] for name in _SHIPMENT_FIELDS if name in fields}
+    changes = {name: fields[name] for name in (*_SHIPMENT_FIELDS, "customer_key") if name in fields}
     defaults: dict[str, Any] = {"opted_out": False, "created_at": now}
     current = await database["shipments"].find_one({"awb": awb})
     if reopen and (current or {}).get("status") == "resolved":
@@ -120,6 +122,10 @@ async def save_shipment(
         },
         upsert=True,
     )
+    # STOP may have come before we knew whose shipment this was.
+    key = changes.get("customer_key")
+    if key and current and current.get("opted_out") and not current.get("customer_key"):
+        await record_opt_out(database, key, awb)
 
 
 async def sync_ndr_events(
@@ -239,7 +245,9 @@ async def compute_metrics(
     languages |= {c["awb"]: c["language"] for c in conversations if c.get("language")}
 
     replies = await database["messages"].count_documents({**within, "role": "assistant"})
-    calls = await database["reminders"].count_documents({**within, "voice_status": "called"})
+    calls = await database["reminders"].count_documents(
+        {**within, "voice_status": "called", "metadata.voice_dry_run": {"$ne": True}}  # mocked calls are free
+    )
     cost = replies * settings.cost_per_agent_reply_inr + calls * settings.cost_per_voice_call_inr
     total = len(awbs)
     return {

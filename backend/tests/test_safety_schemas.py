@@ -105,3 +105,45 @@ def test_schemas_coerce_enums_and_reject_bad_values() -> None:
             ExtractedEntities(**bad)
     with pytest.raises(ValidationError):
         BrandConfig(brand_id="b", name="n", tone="t", allowed_actions=["refund"], languages=["en"])
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("108, civil lines", "[REDACTED_ADDRESS]"),
+        ("108, civil lines, 400013", "[REDACTED_ADDRESS], 400013"),
+        ("flat 12, mg road", "[REDACTED_ADDRESS], [REDACTED_ADDRESS]"),
+        ("sector 21, noida", "[REDACTED_ADDRESS], noida"),
+        ("flat 5 rajiv gandhi nagar", "[REDACTED_ADDRESS] [REDACTED_ADDRESS]"),
+        ("12 lotus villa, pune 411001", "[REDACTED_ADDRESS], pune 411001"),
+        ("108, koramangala, bangalore", "[REDACTED_ADDRESS], bangalore"),
+        ("108, old temple area 400013", "[REDACTED_ADDRESS] 400013"),
+        ("8-2-120 jubilee hills road", "[REDACTED_ADDRESS]"),
+        ("2026-12-23 mg road", "2026-12-23 [REDACTED_ADDRESS]"),
+        ("mg road 2 baje", "[REDACTED_ADDRESS] 2 baje"),
+    ],
+)
+def test_mask_pii_redacts_lowercase_addresses(text: str, expected: str) -> None:
+    assert mask_pii(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "411001 par bhejo", "23-12-2026 ko aana", "deliver on 23 dec evening", "25, december",
+        "kal 5 baje shaam ko", "2 days baad bhejo", "2, haan, ok", "24 ko main available hoon",
+        "10 minutes main aata hoon", "24 ko market jaunga", "order 12345 kal bhejo",
+    ],
+)
+def test_mask_pii_keeps_lowercase_dates_and_replies(text: str) -> None:
+    assert mask_pii(text) == text
+
+
+@pytest.mark.parametrize(
+    "landmark", ["SBI Bank", "Hanuman Mandir", "Government School", "Reliance Fresh", "near the bus stop"]
+)
+def test_public_landmarks_stay_readable(landmark: str) -> None:
+    """Deliberate, and open for legal review: the agent needs landmarks to correct addresses."""
+    assert mask_pii(f"flat 12, mg road, {landmark}, 411001") == (
+        f"[REDACTED_ADDRESS], [REDACTED_ADDRESS], {landmark}, 411001"
+    )

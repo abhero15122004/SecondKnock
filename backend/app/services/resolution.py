@@ -10,13 +10,19 @@ from enum import Enum
 from typing import Any
 
 from pydantic import BaseModel, computed_field
-from pymongo import DESCENDING
+from pymongo import ASCENDING, DESCENDING
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.agent.schemas import ActionType, ProposedAction
-from app.integrations.tms.client import TMSClient, TMSClientError, TMSNotFoundError
+from app.integrations.tms.client import (
+    TMSAuthenticationError,
+    TMSClient,
+    TMSClientError,
+    TMSNotFoundError,
+)
+from app.services.timeline import TimelineStage, record_stage
 
 logger = logging.getLogger(__name__)
 
@@ -315,7 +321,8 @@ async def execute_tms_resolution(
                     "attempt_count": 1,
                     "started_after": _sequence(latest),
                     "last_error": None,
-                    "metadata": {"base_key": base_key},
+                    # The payload is what reconcile_unknown_operations looks for in the TMS.
+                    "metadata": {"base_key": base_key, "payload": payload},
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -362,3 +369,73 @@ async def execute_tms_resolution(
             operations, awb, tenant_id, action_type, key, OperationStatus.FAILED, error="invalid_payload"
         )
     return await _finish(operations, awb, tenant_id, action_type, key, OperationStatus.SUCCEEDED, response=response)
+
+
+async def _recheck(
+    database: AsyncDatabase, tms_client: TMSClient, operation: dict[str, Any]
+) -> bool:
+    """Confirm one UNKNOWN operation if the TMS shows it. Never writes to the TMS."""
+    operations = database["tms_operations"]
+    awb, key = operation["awb"], operation["idempotency_key"]
+    action, metadata = ActionType(operation["operation_type"]), operation.get("metadata") or {}
+    payload = metadata.get("payload") or {}
+    if any(not payload.get(field) for field in REQUIRED_PAYLOAD[action] if field != "reason"):
+        return False  # saved before payloads were stored, so there is nothing to compare
+    latest = await _latest_success(operations, awb, operation.get("tenant_id"), action)
+    if _sequence(latest) > (operation.get("started_after") or 0):
+        return False  # a newer request replaced this one; confirming it now would hide that
+
+    shipment = await tms_client.get_shipment(awb)
+    # A request repeated after a change has an older twin in the history, which proves nothing.
+    repeated = metadata.get("base_key") not in (None, key)
+    if not shipment_reflects(shipment, action, payload, include_history=not repeated):
+        return False
+    await _finish(
+        operations, awb, operation.get("tenant_id"), action, key,
+        OperationStatus.SUCCEEDED, response=shipment, reconciled=True,
+    )
+    await record_stage(
+        database, awb, TimelineStage.VERIFIED,
+        conversation_id=operation.get("conversation_id"),
+        metadata={"action": action.value, "source": "reconciliation"},
+    )
+    return True
+
+
+async def reconcile_unknown_operations(
+    database: AsyncDatabase, tms_client: TMSClient, limit: int = 20
+) -> dict[str, int]:
+    """Check UNKNOWN operations against the TMS and mark the ones it shows as SUCCEEDED.
+
+    It only reads from the TMS, so it can never book anything twice. Operations that are not
+    confirmed stay UNKNOWN and move to the back of the queue. Operations made with another
+    TMS account (graded chats) are skipped, because this client cannot see them.
+    """
+    operations = database["tms_operations"]
+    cursor = (
+        operations.find({"status": OperationStatus.UNKNOWN.value, "tenant_id": None})
+        .sort([("updated_at", ASCENDING)])
+        .limit(limit)
+    )
+    counts = {"checked": 0, "confirmed": 0, "errors": 0}
+    for operation in await cursor.to_list(length=limit):
+        counts["checked"] += 1
+        try:
+            confirmed = await _recheck(database, tms_client, operation)
+        except TMSAuthenticationError as exc:
+            counts["errors"] += 1
+            logger.error("reconciliation stopped: %s", exc.error_code)
+            break  # every other check would fail the same way
+        except (TMSClientError, PyMongoError) as exc:
+            counts["errors"] += 1
+            logger.warning("reconciliation of one operation failed: %s", type(exc).__name__)
+            confirmed = False
+        counts["confirmed"] += confirmed
+        if not confirmed:
+            await operations.update_one(
+                {"idempotency_key": operation["idempotency_key"], "status": OperationStatus.UNKNOWN.value},
+                {"$set": {"updated_at": datetime.now(timezone.utc)}},
+            )
+    if counts["checked"]:
+        logger.info("reconciled UNKNOWN TMS operations: %s", counts)
+    return counts

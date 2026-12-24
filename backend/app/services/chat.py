@@ -20,12 +20,14 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 from app.agent.graph import compile_agent_graph
 from app.agent.nodes import ExecuteFn, LLMCallable, openai_llm
 from app.agent.prompts import build_opening_message
+from app.agent.safety import detect_stop_intent
 from app.agent.schemas import ActionType, BrandConfig, Language, ProposedAction
 from app.agent.state import AgentMessage, AgentState
 from app.core.exceptions import AppError, ResourceNotFoundError
 from app.integrations.tms.client import TMSClient, TMSClientError
 from app.services.agent_runner import make_execute, make_load, make_save
 from app.services.operations import read_tms_fields
+from app.services.opt_outs import is_customer_opted_out, opt_out_key
 from app.services.resolution import ResolutionResult
 from app.services.timeline import COLLECTION as TIMELINE
 from app.services.timeline import TimelineStage, record_stage
@@ -36,6 +38,8 @@ logger = logging.getLogger(__name__)
 TMS_LOOKUP_TIMEOUT_SECONDS = 15
 STALE_TURN = timedelta(minutes=10)  # a turn this old died with its process
 HISTORY_LIMIT = 1000
+RECOVERY_MAX_AGE = timedelta(hours=24)  # older "tomorrow" messages would book the wrong day
+RECOVERY_LIMIT = 50
 PUBLIC_ROLES = {"customer": "customer", "assistant": "agent", "operator": "human_operator"}
 
 DEFAULT_BRAND = BrandConfig(
@@ -82,9 +86,13 @@ async def get_conversation(database: AsyncDatabase, awb: str) -> dict[str, Any] 
 
 
 async def ensure_conversation(
-    database: AsyncDatabase, awb: str, conversation_id: str | None = None
+    database: AsyncDatabase, awb: str, conversation_id: str | None = None, *, isolated: bool = False
 ) -> dict[str, Any]:
-    """Return the shipment's latest conversation, or the given one. Creates it if missing."""
+    """Return the shipment's latest conversation, or the given one. Creates it if missing.
+
+    An `isolated` conversation neither obeys nor sets customer-wide opt-outs. It is meant for
+    grading, where many test shipments can share one phone number.
+    """
     if not conversation_id and (conversation := await get_conversation(database, awb)):
         return conversation
     now = _now()
@@ -98,6 +106,7 @@ async def ensure_conversation(
                 "turn_status": "idle",
                 "human_takeover": False,
                 "opted_out": False,
+                "isolated": isolated,
                 "created_at": now,
                 "updated_at": now,
             }
@@ -122,6 +131,7 @@ async def _lookup_shipment(tms_client: TMSClient, awb: str, api_key: str | None)
     fields = {**read_tms_fields(source), "status": source.get("status")}
     wanted = (
         "brand_id", "brand_name", "status", "payment_mode", "city", "pincode", "preferred_language", "reason_code",
+        "customer_key",
     )
     details: dict[str, Any] = {
         name: str(fields[name]) for name in wanted if isinstance(fields.get(name), (str, int))
@@ -339,7 +349,10 @@ async def _run_locked(
         "awb": awb,
         "brand_config": await load_brand_config(database, shipment.get("brand_id")),
         "messages": messages,
-        "opted_out": bool(shipment.get("opted_out")),  # an opt-out covers every conversation
+        "known_city": shipment.get("city"),
+        "known_pincode": str(shipment["pincode"]) if shipment.get("pincode") else None,
+        # An opt-out covers every conversation and every shipment of the customer.
+        "opted_out": bool(shipment.get("opted_out")) or await is_customer_opted_out(database, conversation),
     }
 
     tracked: list[ActionType] = []
@@ -349,7 +362,8 @@ async def _run_locked(
         make_execute(database, tms_client, api_key=api_key, tenant_id=tenant_id),
         tracked,
     )
-    graph = compile_agent_graph(llm, make_load(database), make_save(database), execute)
+    save = make_save(database, await opt_out_key(database, conversation))
+    graph = compile_agent_graph(llm, make_load(database), save, execute)
     result: AgentState = await graph.ainvoke(state)
 
     await _mark_processed(database, pending, result.get("language"))
@@ -433,12 +447,72 @@ async def run_agent_turn(
     return result
 
 
-async def run_agent_turn_in_background(database: AsyncDatabase, tms_client: TMSClient, awb: str) -> None:
+async def run_agent_turn_in_background(
+    database: AsyncDatabase, tms_client: TMSClient, awb: str, conversation_id: str | None = None
+) -> None:
     """Run a turn and log only the error type, since messages in a traceback are private."""
     try:
-        await run_agent_turn(database, tms_client, awb)
+        await run_agent_turn(database, tms_client, awb, conversation_id=conversation_id)
     except Exception as exc:
         logger.error("agent turn failed: %s", type(exc).__name__)
+
+
+async def _needs_recovery(database: AsyncDatabase, conversation: dict[str, Any] | None) -> bool:
+    if not conversation or conversation.get("opted_out"):
+        return False
+    if conversation.get("isolated"):
+        return False  # its TMS key was only in memory; ours could belong to another account
+    conversation_id = conversation["conversation_id"]
+    if conversation.get("human_takeover"):
+        # A person answers here, but a STOP must still be recorded. The agent stays silent.
+        pending = await _pending_messages(database, conversation_id)
+        return any(detect_stop_intent(message["content"]) for message in pending)
+    newest = (
+        database["messages"]
+        .find({"conversation_id": conversation_id})
+        .sort([("created_at", DESCENDING), ("_id", DESCENDING)])
+        .limit(1)
+    )
+    [last] = await newest.to_list(length=1)
+    return last["role"] == "customer"
+
+
+async def recover_unanswered_conversations(
+    database: AsyncDatabase, tms_client: TMSClient | None = None
+) -> list[str]:
+    """Find customer messages that a restart left unanswered, and answer them.
+
+    Returns the conversation ids. Without `tms_client` they are only logged. Safe to repeat:
+    handled messages are marked, and turns of one conversation never overlap.
+    """
+    cutoff = _now() - RECOVERY_MAX_AGE
+    waiting = {"role": "customer", "processed": False}
+    cursor = (
+        database["messages"]
+        .find({**waiting, "created_at": {"$gte": cutoff}})
+        .sort([("created_at", ASCENDING)])
+        .limit(HISTORY_LIMIT)
+    )
+    ids = dict.fromkeys(m["conversation_id"] for m in await cursor.to_list(length=HISTORY_LIMIT))
+    if too_old := await database["messages"].count_documents({**waiting, "created_at": {"$lt": cutoff}}):
+        logger.warning("%d unanswered message(s) are too old to answer automatically", too_old)
+
+    found: list[dict[str, Any]] = []
+    for conversation_id in ids:
+        conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
+        if await _needs_recovery(database, conversation):
+            found.append(conversation)
+    if len(found) > RECOVERY_LIMIT:
+        logger.warning("recovering %d of %d unanswered conversations", RECOVERY_LIMIT, len(found))
+        found = found[:RECOVERY_LIMIT]
+    elif found:
+        logger.info("recovering %d unanswered conversation(s)", len(found))
+    if tms_client:
+        for conversation in found:  # one at a time, to stay within the TMS and LLM limits
+            await run_agent_turn_in_background(
+                database, tms_client, conversation["awb"], conversation["conversation_id"]
+            )
+    return [conversation["conversation_id"] for conversation in found]
 
 
 # --- Opening message ---------------------------------------------------------
@@ -480,7 +554,13 @@ async def start_outreach(
         conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
         if created:
             await _record(database, conversation, TimelineStage.NDR_RECEIVED, source="chat")
-        if shipment.get("opted_out") or shipment.get("status") in ("resolved", "delivered"):
+        if shipment.get("opted_out") or await is_customer_opted_out(database, conversation):
+            # Stored here too, so the chat and the dashboard show why it is silent.
+            muted = {"$set": {"opted_out": True, "status": "opted_out", "updated_at": _now()}}
+            await database["conversations"].update_one({"conversation_id": conversation_id}, muted)
+            await database["shipments"].update_one({"awb": awb}, muted)
+            return False
+        if shipment.get("status") in ("resolved", "delivered"):
             return False
         if block_reason(conversation):
             return False
@@ -578,7 +658,7 @@ async def send_operator_message(database: AsyncDatabase, awb: str, content: str)
     await set_takeover(database, awb, True)
     async with _lock_for(conversation_id):
         current = await database["conversations"].find_one({"conversation_id": conversation_id})
-        if current.get("opted_out"):
+        if current.get("opted_out") or await is_customer_opted_out(database, current):
             raise AppError(
                 "The customer opted out of messages.", status_code=409, error_code="customer_opted_out"
             )

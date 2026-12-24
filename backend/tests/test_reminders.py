@@ -2,16 +2,25 @@
 
 import asyncio
 import copy
+import hashlib
+import logging
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pymongo.errors import DuplicateKeyError
 
 from app.agent.safety import IST, guard_outbound_reply
 from app.core.config import get_settings
+from app.core.exceptions import AppError
 from app.database.models.conversation import ReminderDocument
+from app.integrations.tms.client import TMSClient
+from app.services import chat
+from app.services.operations import save_event
+from app.services.opt_outs import customer_key, record_opt_out
 from app.services.timeline import get_timeline, record_stage
 from app.workers import reminders, voice_fallback
 from app.workers.celery_app import celery_app
@@ -24,6 +33,7 @@ from app.workers.reminders import (
     send_reminder,
 )
 from app.workers.voice_fallback import run_voice_fallback
+from tests.test_day4_api import Database
 
 
 class FakeCollection:
@@ -326,3 +336,130 @@ async def test_replies_are_ordered_even_with_equal_timestamps(replied_after: boo
     for message in h.db["messages"].docs:
         message["created_at"] = h.reminder["created_at"]
     assert await h.remind() == ("cancelled" if replied_after else "sent")
+
+
+# --- Mock labels -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mocked_dispatches_are_labelled(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
+    h = Harness()
+    await h.schedule()
+    assert await send_reminder(h.db, "C1", enqueue_voice=h.enqueue_voice) == "sent"
+    assert await run_voice_fallback(h.db, "C1") == "called"
+    assert "MOCKED reminder" in caplog.text and "MOCKED voice call" in caplog.text
+    assert h.reminder["metadata"] == {
+        "dry_run": True, "delivery": "mocked", "voice_dry_run": True, "voice_delivery": "mocked",
+    }
+    entries = await get_timeline(h.db, "A1")
+    assert [(e["metadata"]["delivery"], e["metadata"]["dry_run"]) for e in entries] == [("mocked", True)] * 2
+
+
+@pytest.mark.asyncio
+async def test_real_dispatches_are_labelled_live() -> None:
+    h = Harness()
+    await h.schedule()
+    await h.remind()
+    await h.voice()
+    assert h.reminder["metadata"]["delivery"] == h.reminder["metadata"]["voice_delivery"] == "live"
+
+
+# --- Customer-wide STOP ------------------------------------------------------
+
+PHONE = "+91 98765 43210"
+
+
+def _event(awb: str, phone: str) -> dict:
+    return {"ndr_id": f"N-{awb}", "awb": awb, "brand": "Acme", "customer": {"name": "Ravi", "phone": phone}}
+
+
+@pytest.fixture
+def customer_db():
+    """A1 and A2 belong to one customer, written differently; B1 to another."""
+    db = Database()
+    for awb, phone in (("A1", PHONE), ("A2", "09876543210"), ("B1", "9123456789")):
+        asyncio.run(save_event(db, _event(awb, phone)))
+    return db
+
+
+def _reminder(db, awb: str) -> str | None:
+    return next((r["status"] for r in db["reminders"].docs if r["awb"] == awb), None)
+
+
+@pytest.mark.asyncio
+async def test_stop_covers_every_shipment_of_the_customer(customer_db) -> None:
+    db, tms, enqueue, send = customer_db, AsyncMock(spec=TMSClient), AsyncMock(), AsyncMock()
+    assert await chat.start_outreach(db, tms, "A2")
+    assert await schedule_reminder(db, "conv-A2", "A2", enqueue=enqueue)
+
+    await chat.accept_customer_message(db, "A1", "STOP")
+    await chat.run_agent_turn(db, tms, "A1", llm=AsyncMock(), enqueue_reminder=enqueue)
+
+    # The reminder already waiting for the other shipment is not sent, and none can be added.
+    assert await send_reminder(db, "conv-A2", send=send, enqueue_voice=enqueue) == "cancelled"
+    assert _reminder(db, "A2") == "cancelled" and not await schedule_reminder(db, "conv-A2", "A2", enqueue=enqueue)
+    send.assert_not_awaited()
+
+    # A shipment that appears later is muted too; another customer's is not.
+    await save_event(db, _event("A3", "98765-43210"))
+    assert not await chat.start_outreach(db, tms, "A3")
+    assert (await chat.get_history(db, "A3"))["turn_status"] == "opted_out"
+    with pytest.raises(AppError):
+        await chat.send_operator_message(db, "A2", "hello")
+    assert await chat.start_outreach(db, tms, "B1")
+
+
+@pytest.mark.asyncio
+async def test_only_a_hash_of_the_phone_is_stored(customer_db) -> None:
+    db = customer_db
+    await chat.accept_customer_message(db, "A1", "STOP")
+    await chat.run_agent_turn(db, AsyncMock(spec=TMSClient), "A1", llm=AsyncMock())
+    [record] = db["opt_outs"].docs
+    assert record["_id"] == hashlib.sha256(b"919876543210").hexdigest() and record["awb"] == "A1"
+    assert "9876543210" not in re.sub(r"[0-9a-f]{64}", "", str([c.docs for c in db.values()]))
+
+
+@pytest.mark.asyncio
+async def test_voice_call_respects_stop_on_another_shipment(customer_db) -> None:
+    db, call = customer_db, AsyncMock()
+    await chat.start_outreach(db, AsyncMock(spec=TMSClient), "A2")
+    await schedule_reminder(db, "conv-A2", "A2", enqueue=AsyncMock())
+    await send_reminder(db, "conv-A2", send=AsyncMock(), enqueue_voice=AsyncMock())
+    await record_opt_out(db, customer_key(PHONE), "A1")
+    assert await run_voice_fallback(db, "conv-A2", place_call=call) == "cancelled"
+    call.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_phone_learned_after_stop_still_counts() -> None:
+    db, tms = Database(), AsyncMock(spec=TMSClient)
+    tms.get_shipment.return_value = {"awb": "A1"}
+    await chat.accept_customer_message(db, "A1", "STOP")
+    await chat.run_agent_turn(db, tms, "A1", llm=AsyncMock())
+    assert db["opt_outs"].docs == []
+    await save_event(db, _event("A1", PHONE))
+    await save_event(db, _event("A2", PHONE))
+    assert not await chat.start_outreach(db, tms, "A2")
+
+
+@pytest.mark.asyncio
+async def test_isolated_conversations_do_not_mute_the_customer(customer_db) -> None:
+    db, tms = customer_db, AsyncMock(spec=TMSClient)
+    await chat.ensure_conversation(db, "A1", "eval-1", isolated=True)
+    await chat.accept_customer_message(db, "A1", "STOP", conversation_id="eval-1")
+    await chat.run_agent_turn(db, tms, "A1", llm=AsyncMock(), conversation_id="eval-1")
+    assert db["opt_outs"].docs == []
+    assert await chat.start_outreach(db, tms, "A2")
+
+
+@pytest.mark.parametrize(
+    "phone", ["9876543210", "09876543210", "+91-98765-43210", "91 9876543210", " (+91) 98765 43210", 9876543210]
+)
+def test_phone_formats_share_one_key(phone) -> None:
+    assert customer_key(phone) == customer_key(PHONE)
+
+
+@pytest.mark.parametrize("phone", [None, "", "98XXXXXX10", "********10", "12345", "not a phone"])
+def test_masked_or_incomplete_phones_have_no_key(phone) -> None:
+    assert customer_key(phone) is None

@@ -26,6 +26,11 @@ _OPERATION_FIELDS = (
 )
 
 
+def _public_shipment(shipment: dict[str, Any]) -> dict[str, Any]:
+    """Leave out the phone hash, which could be reversed by trying every number."""
+    return serialize_mongo_doc({name: value for name, value in shipment.items() if name != "customer_key"})
+
+
 class TakeoverRequest(BaseModel):
     active: bool
 
@@ -96,7 +101,7 @@ async def list_shipments(
         raise DatabaseUnavailableError(f"Failed to query shipments: {type(exc).__name__}") from exc
 
     for shipment in shipments:
-        item, conversation = serialize_mongo_doc(shipment), conversations.get(shipment["awb"])
+        item, conversation = _public_shipment(shipment), conversations.get(shipment["awb"])
         item["conversation"] = conversation and {
             **{name: conversation.get(name) for name in ("conversation_id", "status", "language", "updated_at")},
             "turn_status": turn_status(conversation),
@@ -117,7 +122,7 @@ async def get_shipment(awb: str, scope: Scope, database: Database) -> dict[str, 
     except PyMongoError as exc:
         raise DatabaseUnavailableError(f"Failed to fetch shipment: {type(exc).__name__}") from exc
     return {
-        "data": serialize_mongo_doc(shipment),
+        "data": _public_shipment(shipment),
         **{name: value for name, value in chat.items() if name != "awb"},
         "timeline": [serialize_mongo_doc(entry) for entry in timeline],
         # The stored TMS response is left out because it can hold customer details.

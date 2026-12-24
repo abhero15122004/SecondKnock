@@ -1,7 +1,4 @@
-"""LangGraph-based NDR rescue agent foundation package.
-
-No LLM calls, intent classification, or TMS actions are implemented yet.
-"""
+"""LangGraph agent that resolves failed deliveries in chat."""
 
 from app.agent.state import AgentState
 

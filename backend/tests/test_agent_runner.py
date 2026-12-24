@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.agent.nodes import Extraction
-from app.agent.prompts import UNCONFIRMED_REPLIES
+from app.agent.prompts import OPT_OUT_REPLIES, UNCONFIRMED_REPLIES
 from app.agent.safety import guard_outbound_reply
 from app.agent.schemas import ActionType, Language
 from app.integrations.tms.client import TMSClient, TMSServerError, TMSTimeoutError, TMSValidationError
@@ -205,9 +205,10 @@ async def test_stop_is_saved_cancels_reminder_and_reaches_tms(chat) -> None:
     result = await chat.say("STOP")
     assert chat.conversation["opted_out"] and chat.conversation["status"] == "opted_out"
     assert chat.db["reminders"].docs[0]["metadata"] == {"reason": "customer_replied"}
-    assert result["messages"][-1]["role"] == "customer"
+    assert chat.db["messages"].docs[-1]["content"] == OPT_OUT_REPLIES[Language.EN]
     chat.tms.opt_out.assert_awaited_once()
-    await chat.say("hello?")
+    silent = await chat.say("hello?")
+    assert silent["messages"][-1]["role"] == "customer"  # nothing after the confirmation
     chat.tms.opt_out.assert_awaited_once()  # served from cache
 
 
@@ -262,3 +263,20 @@ async def test_parallel_messages_are_not_lost(chat) -> None:
 @pytest.mark.parametrize("language", list(Language))
 def test_unconfirmed_replies_are_safe(language) -> None:
     assert guard_outbound_reply(UNCONFIRMED_REPLIES[language])[0]
+
+
+@pytest.mark.asyncio
+async def test_shipment_city_reaches_the_tms(chat) -> None:
+    chat.db["shipments"].docs[0].update(city="Pune", pincode="411001")
+    result = await chat.say("It is 12 MG Road, 411002", **{**ADDRESS, "city": None, "pincode": "411002"})
+    assert result["outcome"].success
+    assert chat.tms.update_address.await_args.args == ("A1", "12 MG Road", "", "Pune", "411002")
+
+
+@pytest.mark.asyncio
+async def test_city_is_not_kept_when_the_first_pincode_was_refused(chat) -> None:
+    chat.db["shipments"].docs[0].update(city="Pune", pincode="411001")
+    chat.tms.check_pincode.side_effect = [{"serviceable": False}, {"serviceable": True}]
+    await chat.say("It is 12 MG Road, 411002", **{**ADDRESS, "city": None, "pincode": "411002"})
+    assert (await chat.say("560001", pincode="560001"))["missing_fields"] == ["city"]
+    assert chat.writes == []

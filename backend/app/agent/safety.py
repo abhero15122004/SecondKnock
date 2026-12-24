@@ -24,7 +24,8 @@ _CARD_RE = re.compile(
 # Numbers after a house keyword that are really a time, price or discount.
 _NOT_HOUSE_NO = r"(?!\d+\s*(?:%|(?:am|pm|baje|off|rs|rupees)\b|बजे|மணி))"
 _HOUSE_RE = re.compile(
-    r"\b(?:(?:flat|house|plot|door|apartment|apt|room|shop|block|tower|wing|floor|sector|gali|makaan|makan)"
+    r"\b(?:(?:flat|house|plot|door|apartment|apt|room|shop|block|tower|wing|floor|sector|gali|makaan|makan"
+    r"|phase|pocket|ward|building|bldg|lane|street|road)"
     r"(?:\s*(?:no|number|num)\b\.?)?|(?:h|d|ghar)\.?\s*(?:no|number)\b\.?)"
     rf"\s*[:#-]?\s*{_NOT_HOUSE_NO}(?:[a-z]{{1,2}}[-\s]?)?\d[\w/-]*"
     r"|\b\d+(?:st|nd|rd|th)\s+(?:floor|main|cross)\b"
@@ -40,13 +41,37 @@ _STREET_STOPWORDS = (
     "|monday|tuesday|wednesday|thursday|friday|saturday|sunday|morning|afternoon|evening"
     "|jan|january|feb|february|mar|march|apr|april|may|jun|june|jul|july|aug|august"
     "|sep|sept|september|oct|october|nov|november|dec|december"
+    "|day|days|din|baje|hour|hours|ghante|minute|minutes|min|not|no|nahi|mat|haan|yes|ok|okay"
+    "|ko|ke|ki|ka|se|par|pe|mein|hai|hoon|parcel|order|delivery"
 )
 _NAME = rf"(?!(?i:{_STREET_STOPWORDS})\b)"
 _PROPER = rf"{_NAME}[A-Z][\w.'-]*"
+# A house number such as 108, 12B or 8-2-120, but not a date, time, price or pincode.
+_HOUSE_NUMBER = (
+    rf"(?<![\w/-])(?i:{_NOT_HOUSE_NO})"
+    r"(?!\d{4}[/-]\d{1,2}[/-]\d{1,2}(?!\d)|\d{1,2}[/-]\d{1,2}[/-]\d{4})"
+    r"\d{1,5}[A-Za-z]?(?:[/-]\d{1,4}[A-Za-z]?)*(?![\w/-])"
+)
+_WORD = rf"{_NAME}[A-Za-z][A-Za-z.'-]*"
+# Words that name a locality by themselves, and ones that do so only after a house number.
+_LOCALITY = r"(?:lines|vihar|enclave|mohalla|chowk|society|extension|residency|heights|bazaa?r)"
+_NUMBERED_LOCALITY = (
+    r"(?:street|st|road|rd|lane|avenue|marg|gali|nagar|colony|layout|salai|theru|park|gardens?|villas?|market"
+    rf"|complex|circle|towers?|apartments?|apts?|{_LOCALITY}"
+    r"|\w{2,}(?:nagar|vihar|puram|ganj|gunj|bagh|wadi|palli|pally|halli|pet|gudi))"
+)
 _STREET_RE = re.compile(
+    # Any letter case, after a house number: "108, civil lines", "12 lotus villa", "7 indiranagar".
+    rf"{_HOUSE_NUMBER},?\s*(?:{_WORD}\s+){{0,3}}(?i:{_NUMBERED_LOCALITY})\b|"
+    # The same after "flat 5", which is already replaced by a [...] token at this point.
+    rf"(?:(?<=\]\s)|(?<=\],\s))(?:{_WORD}\s+){{0,3}}(?i:{_NUMBERED_LOCALITY})\b|"
+    # "108, old temple area, 400013" and "108, koramangala, bangalore".
+    rf"{_HOUSE_NUMBER},\s*(?:{_WORD}\s+){{0,3}}{_WORD}(?=[\s,-]*\d{{6}}\b)|"
+    rf"{_HOUSE_NUMBER},\s*{_NAME}[A-Za-z]{{5,}}(?=\s*,\s*{_NAME}[A-Za-z]{{5,}})|"
+    rf"\b{_WORD}\s+(?i:{_LOCALITY})\b|"
     # "108, Civil Lines, 400013": house number, then a locality name.
     rf"\b\d{{1,5}}[A-Za-z]?(?:[/-]\d+)?,\s*(?:{_PROPER}(?:\s+{_PROPER}){{1,3}}|{_PROPER}(?=\s*,|\s+\d{{6}}\b))|"
-    r"\b(?:\d[\w/-]*,?\s+)?"
+    rf"(?:{_HOUSE_NUMBER},?\s+|\b)"
     rf"(?:{_NAME}[A-Z][\w.'-]*\s+){{0,3}}{_NAME}[A-Za-z][\w.'-]*\s+"
     r"(?i:street|st|road|rd|lane|avenue|marg|gali|nagar|colony|layout|salai|theru)\b"
     r"|[^\s,।]+\s+(?:रोड|गली|मार्ग|सड.{0,2}क|नगर|कॉलोनी|தெரு|சாலை|நகர்)"

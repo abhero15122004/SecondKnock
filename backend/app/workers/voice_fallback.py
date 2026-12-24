@@ -19,7 +19,7 @@ CallFn = Callable[[str, str | None], Awaitable[None]]  # (conversation_id, awb)
 
 async def mock_place_call(conversation_id: str, awb: str | None) -> None:
     """Placeholder until a voice provider is connected. Calls no one."""
-    logger.info("mock voice call for conversation %s", conversation_id)
+    logger.info("MOCKED voice call for conversation %s: no one was called", conversation_id)
 
 
 async def run_voice_fallback(
@@ -48,11 +48,15 @@ async def run_voice_fallback(
     except Exception as exc:
         logger.warning("voice call failed for %s: %s", conversation_id, type(exc).__name__)
         return await finish("failed", **{"metadata.voice_reason": type(exc).__name__})
-    status = await finish("called")
+    dry_run = place_call is mock_place_call
+    delivery = "mocked" if dry_run else "live"
+    status = await finish(
+        "called", **{"metadata.voice_dry_run": dry_run, "metadata.voice_delivery": delivery}
+    )
     if awb:
         await record_stage(
             database, awb, TimelineStage.CONTACTED,
-            conversation_id=conversation_id, metadata={"channel": "voice"},
+            conversation_id=conversation_id, metadata={"channel": "voice", "delivery": delivery, "dry_run": dry_run},
         )
     return status
 

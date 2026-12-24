@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from app.agent.schemas import ValidationResult
+from app.agent.prompts import OPT_OUT_REPLIES
+from app.agent.schemas import Language, ValidationResult
 from app.api.routes import eval_hooks
 from app.api.routes.chat import get_tms_client
 from app.core.config import Settings, get_settings
@@ -101,6 +102,7 @@ async def test_start_reads_tms_and_returns_the_opening(api, db, tms) -> None:
         assert part in message["text"]
     tms.get_shipment.assert_awaited_once_with("A1", api_key=KEY)
     tms.fetch_ndr_events.assert_awaited_once_with(awb="A1", api_key=KEY)
+    assert db["conversations"].docs[0]["isolated"]  # a graded STOP must not mute other chats
     assert (await api.get("/api/shipments")).status_code == 401  # other routes stay protected
 
 
@@ -136,9 +138,10 @@ async def test_key_and_private_data_are_never_stored_or_logged(api, db, tms, cap
 
 
 @pytest.mark.asyncio
-async def test_stop_returns_no_messages_and_reaches_tms(api, tms) -> None:
+async def test_stop_is_confirmed_once_and_reaches_tms(api, tms) -> None:
     conversation_id = (await start(api))["conversation_id"]
-    assert (await say(api, conversation_id, "STOP")).json() == {"messages": []}
+    stopped = (await say(api, conversation_id, "STOP")).json()
+    assert stopped == {"messages": [{"text": OPT_OUT_REPLIES[Language.HINGLISH]}]}
     assert tms.opt_out.await_args.kwargs["api_key"] == KEY
     assert (await say(api, conversation_id, "hello?")).json() == {"messages": []}
 

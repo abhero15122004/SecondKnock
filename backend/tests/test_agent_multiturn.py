@@ -4,7 +4,7 @@ import pytest
 
 from app.agent.graph import compile_agent_graph
 from app.agent.nodes import Extraction
-from app.agent.prompts import FALLBACK_REPLIES
+from app.agent.prompts import FALLBACK_REPLIES, OPT_OUT_REPLIES
 from app.agent.schemas import ActionType, BrandConfig, Language
 
 BRAND = BrandConfig(
@@ -130,7 +130,7 @@ async def test_address_line1_is_remembered_and_not_asked_again() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("text", ["STOP", "unsubscribe", "message mat bhejo", "मैसेज मत भेजो", "நிறுத்துங்கள்"])
-async def test_stop_halts_before_llm(text: str) -> None:
+async def test_stop_is_confirmed_once_without_llm(text: str) -> None:
     chat = Conversation()
     await chat.say("Please change my delivery date", intent="reschedule")
     calls = len(chat.llm_calls)
@@ -138,24 +138,31 @@ async def test_stop_halts_before_llm(text: str) -> None:
     stopped = await chat.say(text)
     assert stopped["opted_out"] and stopped["status"] == "opted_out"
     assert stopped["outcome"].action is ActionType.OPT_OUT
-    assert stopped["messages"][-1]["role"] == "customer"
+    assert stopped["messages"][-1]["content"] in OPT_OUT_REPLIES.values()
 
-    later = await chat.say("hello?")
-    assert later["opted_out"] and later["messages"][-1]["role"] == "customer"
+    for later in ("hello?", "STOP"):
+        assert (await chat.say(later))["messages"][-1]["role"] == "customer"
     assert len(chat.llm_calls) == calls
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("intent", "text"), [("abuse", "you people are useless idiots"), ("not_ordered", "I never ordered this")]
-)
-async def test_polite_closure(intent: str, text: str) -> None:
+async def test_abuse_is_closed_politely() -> None:
     chat = Conversation()
-    result = await chat.say(text, intent=intent)
+    result = await chat.say("you people are useless idiots", intent="abuse")
     assert result["outcome"].action is ActionType.CLOSE_POLITELY
     assert result["status"] == "resolved" and result["missing_fields"] == []
     assert "politely" in chat.reply_prompt
     assert result["messages"][-1]["content"] == REPLIES["en"]
+
+
+@pytest.mark.asyncio
+async def test_never_ordered_is_returned_after_a_yes() -> None:
+    chat = Conversation()
+    asked = await chat.say("I never ordered this", intent="not_ordered")
+    assert asked["missing_fields"] == ["return_confirmation"] and asked["outcome"] is None
+    assert "reply YES" in chat.reply_prompt
+    confirmed = await chat.say("Yes, correct")
+    assert confirmed["outcome"].action is ActionType.RTO and confirmed["status"] == "resolved"
 
 
 @pytest.mark.asyncio

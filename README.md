@@ -1,144 +1,184 @@
 # Dellivery NDR Rescue
 
-An AI-powered, multilingual Non-Delivery Report (NDR) resolution platform for Dellivery.
+An AI agent that contacts customers after a failed delivery (NDR), in English, Hindi, Hinglish or Tamil. It agrees a new slot, corrects the address, switches to online payment or arranges a return, and writes the result to the Dellivery TMS. The operations team can watch every chat and take over.
 
-> **Status:** Day 4 application complete: multilingual agent, TMS write-back, reminders, operations API and console. Messaging and voice sending are still mocked, and the 300-conversation evaluation engine is still to come.
+> **Pilot release.** WhatsApp and voice sending are simulated. Read [Known limitations](#known-limitations) before using it with real customers.
 
-## Technology Stack
+## Documentation
 
-- **Backend:** Python 3.12, FastAPI, Uvicorn, Pydantic v2, Pydantic Settings, HTTPX, PyMongo (`AsyncMongoClient`), Redis, Celery, python-dotenv, pytest, pytest-asyncio
-- **AI Agent:** LangGraph, LangChain, langchain-openai, OpenAI SDK
-- **Frontend:** React 18, TypeScript, Vite 6, Tailwind CSS v4, React Router v7, Axios, Recharts, Lucide React
-- **Infrastructure:** Docker, Docker Compose, MongoDB 7, Redis 7, Git
+- [Discovery note](docs/discovery.md)
+- [TMS API discovery](docs/tms_api_discovery.md)
+- [Evaluation report](docs/eval_report.md) and [how to run it](evaluation/README.md)
+- [Architecture](docs/architecture.md) and [database design](docs/database_design.md)
 
-## Repository Structure
+## Architecture
 
 ```
-dellivery-ndr-rescue/
-├── backend/
-│   ├── app/
-│   │   ├── api/routes/         # chat.py, ops.py, shipments.py, conversations.py, health.py
-│   │   ├── agent/              # LangGraph agent: prompts, nodes, graph, safety rules
-│   │   ├── core/               # config.py, security.py (API key), logging.py (PII masking)
-│   │   ├── database/           # mongodb.py, indexes.py, models/
-│   │   ├── integrations/tms/   # HTTPX client, rate limiter, retries
-│   │   ├── services/           # chat, resolution, timeline, operations
-│   │   └── workers/            # Celery reminders and voice fallback
-│   ├── tests/                  # pytest unit & integration tests
-│   ├── requirements.txt
-│   └── Dockerfile
-├── frontend/                   # React + TypeScript + Vite operations console
-├── datasets/
-│   ├── raw/                    # Supplied pilot files (ignored by Git)
-│   └── analysis/               # Generated JSON/CSV statistics (PII-free)
-├── scripts/
-│   ├── analyze_datasets.py     # Reusable JSONL dataset analyzer
-│   └── smoke_day4.py           # Live check against MongoDB, Redis, TMS sandbox and OpenAI
-├── evaluation/                 # Future 300-conversation eval harness
-├── docs/
-│   ├── discovery.md            # M1 Discovery Note (<= 2 pages)
-│   ├── tms_api_discovery.md    # TMS sandbox inspection & unresolved items
-│   ├── day1_progress.md        # Day 1 inspection & verification log
-│   ├── architecture.md
-│   └── database_design.md
-├── .env.example
-├── .gitignore
-├── docker-compose.yml
-├── Makefile
-└── README.md
+ Customer chat / Operations console  (React, Vite, Tailwind, Recharts)
+                  |
+          FastAPI, one worker  ----  MongoDB 7
+            |            |
+     LangGraph agent   Redis 7  ----  Celery worker (reminders, voice)
+       |        |
+    OpenAI   Dellivery TMS
 ```
 
-## Prerequisites
+- **The LLM only understands and phrases messages.** Python checks dates, pincodes and brand rules, and makes every TMS change.
+- **No double booking.** Each write has an idempotency key. If a TMS response is lost, the shipment is checked before anything is sent again.
+- **Safety.** STOP is detected without the LLM, confirmed once, and mutes all of the customer's shipments. Replies promising refunds, discounts or free delivery are blocked.
 
-- Python **3.12**
-- Node.js **20+** and npm
-- Docker Desktop (with Docker Compose v2) for MongoDB, Redis, or full-stack containers
+[More detail](docs/architecture.md).
 
-## Environment Setup
+## Local setup
+
+You need Python 3.12, Node.js 20+, and Docker Desktop for MongoDB and Redis.
 
 ```powershell
-Copy-Item .env.example .env
-```
-Fill in values in `.env` as needed. Never commit `.env` or API keys.
+Copy-Item .env.example .env          # then fill in the keys, see Configuration
+docker compose up -d mongodb redis
 
-## Backend Startup
-
-```powershell
+# Backend
 cd backend
-.\.venv\Scripts\Activate.ps1
-uvicorn app.main:app --workers 1 --host 0.0.0.0 --port 8000
-```
+py -3.12 -m venv .venv
+.\.venv\Scripts\pip.exe install -r requirements.txt
+.\.venv\Scripts\uvicorn.exe app.main:app --workers 1 --port 8000
 
-**Always run one worker.** Turns of a conversation are queued with an in-process lock (`app/services/chat.py`), so that two quick messages cannot overwrite each other's state. A second worker has its own lock and would break this. The TMS rate limiter is also per process, so extra workers could go over the 30 requests per minute the TMS allows for each key. For development, `--reload` instead of `--workers 1` also runs a single worker.
+# Reminders, in a second terminal (Windows needs --pool=solo)
+cd backend
+.\.venv\Scripts\celery.exe -A app.workers.celery_app worker --pool=solo
 
-**Planned upgrade for several workers:** replace the in-process lock with a Redis lock per conversation (with an expiry that is renewed while a turn runs), and move the rate limiter to Redis so that all processes share one budget.
-
-Reminders need Redis and a Celery worker in a second terminal (`--pool=solo` is required on Windows):
-
-```powershell
-celery -A app.workers.celery_app worker --pool=solo
-```
-
-Set `APP_API_KEY` (and the same value in `VITE_APP_API_KEY`) to require a key on all `/api` routes. It may be empty only when `APP_ENV` is `development`, `dev`, `local` or `test`.
-
-Endpoints:
-- `GET /health` — independent application, MongoDB, and Redis status (`200` healthy, `503` degraded)
-- `POST /api/chat/{awb}/message` — accept a customer message (`202`); the agent answers in the background
-- `GET /api/chat/{awb}/history` — messages, `turn_status` and extracted details; poll it while `turn_status` is `processing`
-- `POST /api/ops/sync-ndr` — import NDR events from the TMS
-- `GET /api/shipments` — paginated list with `awb` search and `brand`, `ndr_reason`, `language`, `status`, `date_from`, `date_to` filters
-- `GET /api/shipments/{awb}` — shipment, chat, timeline and TMS operations, or `404`
-- `POST /api/shipments/{awb}/takeover` — pause (`{"active": true}`) or release the agent
-- `POST /api/shipments/{awb}/reply` — send a reply written by a person
-- `GET /api/metrics` — dashboard metrics
-- `GET` / `PUT /api/brands/{brand_id}/config` — agent tone, allowed actions and languages
-- `GET /api/conversations/{conversation_id}` — conversation + message history or `404`
-
-## Frontend Startup
-
-```powershell
+# Frontend, in a third terminal
 cd frontend
 npm install
 npm run dev
 ```
-Runs at `http://localhost:5173`.
 
-## Docker Compose Startup
+| Address | What it is |
+|---|---|
+| `http://localhost:5173/ops` | Operations dashboard. Start with **Sync TMS NDRs** |
+| `http://localhost:5173/chat/<AWB>` | What the customer sees. Opening an empty chat sends the first message |
+| `http://localhost:8000/docs` | API reference |
+| `http://localhost:8000/health` | Status of MongoDB, Redis and the TMS settings |
 
-```bash
-docker compose config --quiet
-docker compose up --build
-```
-Stop services with `docker compose down`.
+## Docker setup
 
-## Testing Instructions
-
-```powershell
-cd backend
-.\.venv\Scripts\pytest.exe -q tests
-```
-These tests use fakes and never call OpenAI, the TMS, MongoDB or Redis.
-
-### Live smoke test
-
-With MongoDB, Redis and the API (`--workers 1`) running, and the TMS and OpenAI keys in `.env`:
+Runs everything: MongoDB, Redis, backend, Celery worker and frontend.
 
 ```powershell
-.\backend\.venv\Scripts\python.exe scripts\smoke_day4.py
+docker compose config --quiet        # checks the file
+docker compose up --build -d
+curl.exe http://localhost:8000/health
+docker compose down                  # add -v to delete the data too
 ```
-It syncs one page of NDRs, creates a sandbox shipment for each language and runs a two-message conversation on it. It makes about 16 short OpenAI calls and stops if `TMS_BASE_URL` is not the sandbox.
 
-## Dataset Analysis
+The containers use their own MongoDB and Redis addresses and ignore the `localhost` ones in `.env`. The frontend container runs the Vite development server, which is fine for a pilot but not for production.
+
+## Configuration
+
+All settings are in `.env`, which Git ignores. Never commit it.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `APP_NAME` | `Dellivery NDR Rescue` | Name shown in the API |
+| `APP_ENV` | `development` | Without `APP_API_KEY`, only `development`, `dev`, `local` and `test` are open |
+| `DEBUG` | `true` | Set to `false` when deployed |
+| `API_PREFIX` | `/api` | Path of all API routes |
+| `BACKEND_HOST`, `BACKEND_PORT` | `0.0.0.0`, `8000` | The port is used by the smoke test. Uvicorn takes its own options |
+| `LOG_LEVEL` | `INFO` | Log detail |
+| `APP_API_KEY` | empty | Key for all `/api` routes, sent as `X-API-Key` or `Authorization: Bearer` |
+| `ENABLE_EVAL_HOOKS` | `false` | Opens the [grading hooks](#grading-hooks) |
+| `CORS_ORIGINS` | `localhost:5173` | Websites allowed to call the API, separated by commas |
+| `MONGODB_URI`, `MONGODB_DATABASE` | local, `dellivery_ndr_rescue` | Database |
+| `MONGODB_SERVER_SELECTION_TIMEOUT_MS` | `3000` | How long to wait for MongoDB |
+| `REDIS_URL` | local | Checked by `/health` |
+| `CELERY_BROKER_URL`, `CELERY_RESULT_BACKEND` | local Redis | Reminder queue |
+| `TMS_BASE_URL` | sandbox | TMS address |
+| `TMS_API_KEY` | empty | Created with `POST /v1/sandbox/tenants` |
+| `TMS_AUTH_HEADER_NAME`, `TMS_AUTH_SCHEME` | `Authorization`, `Bearer` | How the key is sent |
+| `TMS_TIMEOUT_SECONDS`, `TMS_MAX_RETRIES` | `15.0`, `3` | Waiting and retries |
+| `TMS_RATE_LIMIT_PER_MINUTE` | `28` | The TMS allows 30 per key. Higher values are lowered to 29 |
+| `OPENAI_API_KEY`, `OPENAI_MODEL` | empty | Both are needed for the agent to answer |
+| `COST_PER_AGENT_REPLY_INR`, `COST_PER_VOICE_CALL_INR` | `0.5`, `3.0` | **Assumed** prices behind the dashboard's cost estimate |
+| `VITE_API_BASE_URL` | `http://localhost:8000` | API address used by the browser |
+| `VITE_APP_API_KEY` | empty | Same value as `APP_API_KEY`. Visitors can read it in the browser |
+
+## API
+
+| Route | Purpose |
+|---|---|
+| `POST /api/chat/{awb}/start` | Send the first message of an empty chat |
+| `POST /api/chat/{awb}/message` | Accept a customer message (`202`); the agent answers in the background |
+| `GET /api/chat/{awb}/history` | Messages and status. Poll while `turn_status` is `processing` |
+| `POST /api/ops/sync-ndr` | Import failed deliveries from the TMS |
+| `GET /api/shipments`, `GET /api/shipments/{awb}` | Search and filter, or see one shipment in full |
+| `POST /api/shipments/{awb}/takeover` | Pause the agent (`{"active": true}`) or release it |
+| `POST /api/shipments/{awb}/reply` | Reply as a person |
+| `GET /api/metrics` | Dashboard numbers |
+| `GET`, `PUT /api/brands/{brand_id}/config` | Tone, allowed actions and languages |
+| `GET /api/conversations/{conversation_id}` | One conversation with its messages |
+
+`X-Brand-Id` or `X-Tenant-Id` limits a request to one brand.
+
+## Grading hooks
+
+For automated grading. Set `ENABLE_EVAL_HOOKS=true` and restart the API. These two routes need no `APP_API_KEY`; when disabled they return `404`.
+
+**Start a conversation.** Reads the shipment and its open NDR from the TMS with the key you send, and returns the agent's first message.
+
+```http
+POST /api/eval/conversations
+{"awb": "<AWB>", "tms_api_key": "<TMS sandbox key>"}
+
+200 {"conversation_id": "eval-...", "messages": [{"text": "Hello! This is ..."}]}
+```
+
+**Send a customer message.** Waits for the whole turn, including the TMS change.
+
+```http
+POST /api/eval/conversations/{conversation_id}/messages
+{"text": "Please deliver it tomorrow evening"}
+
+200 {"messages": [{"text": "..."}]}
+```
+
+- After `STOP`, one confirmation is returned; later messages return `{"messages": []}`.
+- Errors: `401` TMS key refused, `404` unknown AWB or conversation, `422` invalid request, `503` agent or database unavailable. Other TMS failures return their own status.
+- Each start opens a new conversation. The TMS key is kept only in memory, never stored or logged, so conversations end when the API restarts.
+- A turn can take up to a few minutes if the TMS limits the rate. Use a generous client timeout.
+- Anyone with a valid sandbox key can use your OpenAI credit while this is on. Turn it off afterwards.
+
+## Tests and evaluation
 
 ```powershell
-.\backend\.venv\Scripts\python.exe scripts\analyze_datasets.py
+backend\.venv\Scripts\pytest.exe -q backend\tests                          # no live services
+npm --prefix frontend run build
+backend\.venv\Scripts\python.exe -m evaluation.run_eval --mode mock         # rules only, free
+backend\.venv\Scripts\python.exe -m evaluation.run_eval --mode live         # real model, uses OpenAI
+backend\.venv\Scripts\python.exe scripts\smoke_day4.py                      # live end-to-end check
 ```
-Writes PII-free JSON and CSV summaries to `datasets/analysis/`.
 
-## Documentation Links
+The smoke test needs the API, MongoDB and Redis running, plus TMS and OpenAI keys. It creates its own sandbox shipments. The first lines of the [evaluation report](docs/eval_report.md) say whether it came from a mock or a live run; mock scores do not measure the model.
 
-- [M1 Discovery Note](docs/discovery.md)
-- [TMS API Discovery](docs/tms_api_discovery.md)
-- [Day 1 Progress Report](docs/day1_progress.md)
-- [Architecture Overview](docs/architecture.md)
-- [Database Design](docs/database_design.md)
+## Known limitations
+
+- **Messaging and voice are simulated.** Customers write in the web chat. Reminders and voice calls are only logged and marked `dry_run`. Customer phone numbers are not stored, so a real channel needs them from the TMS.
+- **Run one API worker.** Conversation locks and the TMS rate limiter live in one process. More workers could overwrite chats and exceed the TMS limit. The planned fix is a Redis lock per conversation and a shared rate limiter.
+- **Demo-level access control.** There is one shared API key, visible in the browser, and callers choose their own brand. The `?token=` in chat links is passed on but not checked, so anyone with an AWB can open that chat. Real use needs user logins and signed links.
+- **The first message is not automatic.** It is sent when a chat is opened, at any hour. Syncing new NDRs is a button, not a schedule.
+- **A scheduled reattempt is not a delivery.** The sandbox does not report deliveries, so rescue numbers count changes the TMS accepted.
+- **Phone hashes are weak protection.** Customer-wide STOP stores an unsalted SHA-256 of the phone number, which can be reversed by trying every number.
+
+### Open legal question
+
+Phone numbers, emails, payment IDs, house numbers and street names are masked before text goes to OpenAI. **Public landmarks (such as a bank, school or temple) are not masked**, because the agent needs them to correct addresses, and a name typed into the chat is not detected. The client's rule is that no customer addresses reach third-party AI logs, so their legal team should approve this before launch.
+
+## Repository
+
+| Path | Contents |
+|---|---|
+| `backend/` | API, agent, TMS client, workers, tests |
+| `frontend/` | Operations console and customer chat |
+| `evaluation/` | Benchmark on 300 labelled conversations |
+| `scripts/` | Smoke test and dataset analysis |
+| `datasets/` | `raw/` is supplied data (ignored by Git), `analysis/` holds statistics without personal data |
+| `docs/` | Discovery notes, architecture, evaluation report |

@@ -13,6 +13,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from app.agent.prompts import (
     FALLBACK_REPLIES,
+    OPT_OUT_REPLIES,
     UNCONFIRMED_REPLIES,
     build_reply_prompt,
     build_system_prompt,
@@ -60,7 +61,7 @@ INTENT_ACTIONS: dict[Intent, ActionType] = {
     Intent.LANDMARK: ActionType.ADDRESS_UPDATE,
     Intent.PREPAID: ActionType.PREPAID,
     Intent.REFUSAL: ActionType.RTO,
-    Intent.NOT_ORDERED: ActionType.CLOSE_POLITELY,
+    Intent.NOT_ORDERED: ActionType.RTO,
     Intent.STATUS_ENQUIRY: ActionType.REDIRECT,
     Intent.OPT_OUT: ActionType.OPT_OUT,
     Intent.ABUSE: ActionType.CLOSE_POLITELY,
@@ -319,8 +320,12 @@ async def load_state(state: AgentState, load: LoadFn | None = None) -> AgentStat
     return STATE_ADAPTER.validate_python(merged)
 
 
-def _opt_out_update() -> AgentState:
+def _opt_out_update(state: AgentState) -> AgentState:
+    """Record the opt-out, with one last message to confirm it."""
+    language = _chosen_language(state) or _reply_language(state)
+    confirmation: AgentMessage = {"role": "assistant", "content": OPT_OUT_REPLIES[language]}
     return {
+        "messages": [*state["messages"], confirmation],
         "intent": Intent.OPT_OUT,
         "opted_out": True,
         "status": "opted_out",
@@ -331,8 +336,10 @@ def _opt_out_update() -> AgentState:
 
 def pre_safety_stop(state: AgentState) -> AgentState:
     """Honour opt-out before any LLM call, even during human takeover."""
+    if state["opted_out"]:
+        return {}  # confirmed before, so nothing more is sent
     if any(detect_stop_intent(m["content"]) for m in _new_customer_messages(state)):
-        return _opt_out_update()
+        return _opt_out_update(state)
     return {}
 
 
@@ -388,6 +395,14 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
     }
 
 
+def _shipment_city(state: AgentState, pincode: str | None) -> str | None:
+    """Return the shipment's city, unless the new pincode belongs to another postal district."""
+    known = state.get("known_pincode")
+    if pincode and known and pincode[:3] != known[:3]:
+        return None
+    return state.get("known_city")
+
+
 def policy_check(state: AgentState) -> AgentState:
     """Map the intent to an action and validate it with deterministic rules."""
     intent, entities = state.get("intent"), state["entities"]
@@ -419,6 +434,10 @@ def policy_check(state: AgentState) -> AgentState:
         }
 
     missing = [field for field in REQUIRED_FIELDS.get(intent, ()) if not getattr(entities, field)]
+    if "city" in missing and (city := _shipment_city(state, entities.pincode)):
+        missing.remove("city")
+        if entities.pincode:  # filled in only now, because a later pincode can change the city
+            entities = entities.model_copy(update={"city": city})
     errors = [f"missing_{field}" for field in missing]
     if action is ActionType.REATTEMPT and entities.date:
         date_errors = validate_reattempt_date(entities.date, _message_time(state)).errors
@@ -449,7 +468,7 @@ async def tool_call(state: AgentState, execute: ExecuteFn | None = None) -> Agen
     if proposed is None:
         return {"outcome": None}
     if proposed.action is ActionType.OPT_OUT:
-        return _opt_out_update()
+        return _opt_out_update(state)
     if proposed.action not in BRAND_GATED_ACTIONS:
         closed = proposed.action is ActionType.CLOSE_POLITELY
         return {
@@ -476,7 +495,11 @@ async def tool_call(state: AgentState, execute: ExecuteFn | None = None) -> Agen
         }
     if error == "pincode_unserviceable":  # the customer can fix this one
         return {
-            "entities": state["entities"].model_copy(update={"pincode": None}),
+            # The city goes too if it came from the shipment: the next pincode may be elsewhere.
+            "entities": state["entities"].model_copy(
+                update={"pincode": None}
+                | ({"city": None} if state["entities"].city == state.get("known_city") else {})
+            ),
             "validation_result": ValidationResult(is_valid=False, errors=[error]),
             "missing_fields": ["pincode"],
             "outcome": None,
@@ -497,7 +520,7 @@ def _is_sendable(reply: Any, language: Language) -> bool:
 
 
 async def reply_generator(state: AgentState, llm: LLMCallable = openai_llm) -> AgentState:
-    """Write a guarded reply in the customer's language. Opted-out customers get none."""
+    """Write a guarded reply in the customer's language. An opt-out already has its last message."""
     if state["opted_out"]:
         return {}
     language, error = _reply_language(state), state.get("last_error")

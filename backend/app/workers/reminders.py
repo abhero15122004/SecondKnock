@@ -10,6 +10,7 @@ from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.agent.safety import IST
+from app.services.opt_outs import is_customer_opted_out
 from app.services.timeline import TimelineStage, record_stage
 from app.workers.celery_app import celery_app, run_with_database
 
@@ -79,6 +80,8 @@ async def contact_block_reason(
     conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
     if reason := block_reason(conversation):
         return reason
+    if await is_customer_opted_out(database, conversation):
+        return "opted_out"
     replied = await _count_replies(database, conversation_id) > reminder.get("replies_seen", 0)
     return "customer_replied" if replied else None
 
@@ -99,7 +102,7 @@ async def _enqueue_voice(conversation_id: str, when: datetime) -> None:
 
 async def mock_send(conversation_id: str, text: str) -> None:
     """Placeholder until a messaging channel is connected. Sends nothing."""
-    logger.info("mock reminder for conversation %s", conversation_id)
+    logger.info("MOCKED reminder for conversation %s: nothing was sent", conversation_id)
 
 
 # --- Reminder lifecycle ------------------------------------------------------
@@ -119,7 +122,7 @@ async def schedule_reminder(
     still gets at most one.
     """
     conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
-    if block_reason(conversation):
+    if block_reason(conversation) or await is_customer_opted_out(database, conversation):
         return False
     now = datetime.now(timezone.utc)
     due_at = next_contact_time(now + delay)
@@ -200,6 +203,8 @@ async def send_reminder(
 ) -> str:
     """Send the reminder once and queue the voice fallback. Returns the final status.
 
+    With the mock sender the steps still run, but the record and timeline say `dry_run`.
+
     With `due_at`, only the reminder scheduled for that time is sent.
     """
     reminders, query = database["reminders"], {"_id": reminder_id(conversation_id)}
@@ -228,7 +233,11 @@ async def send_reminder(
         logger.warning("reminder failed for %s: %s", conversation_id, type(exc).__name__)
         return await finish("failed", **{"metadata.reason": type(exc).__name__})
 
-    status = await finish("sent", sent_at=started)
+    dry_run = send is mock_send
+    delivery = "mocked" if dry_run else "live"
+    status = await finish(
+        "sent", sent_at=started, **{"metadata.dry_run": dry_run, "metadata.delivery": delivery}
+    )
     await enqueue_voice(conversation_id, next_contact_time(datetime.now(timezone.utc) + VOICE_DELAY))
     if reminder.get("awb"):
         await record_stage(
@@ -236,7 +245,7 @@ async def send_reminder(
             reminder["awb"],
             TimelineStage.CONTACTED,
             conversation_id=conversation_id,
-            metadata={"channel": "reminder", "attempt_number": 1},
+            metadata={"channel": "reminder", "attempt_number": 1, "delivery": delivery, "dry_run": dry_run},
         )
     return status
 

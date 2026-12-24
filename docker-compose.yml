@@ -6,7 +6,7 @@ services:
     ports:
       - "27017:27017"
     environment:
-      MONGO_INITDB_DATABASE: ${MONGODB_DB_NAME:-dellivery_ndr_rescue}
+      MONGO_INITDB_DATABASE: ${MONGODB_DATABASE:-dellivery_ndr_rescue}
     volumes:
       - mongodb_data:/data/db
     healthcheck:
@@ -44,12 +44,12 @@ services:
     environment:
       APP_NAME: ${APP_NAME:-Dellivery NDR Rescue}
       APP_ENV: ${APP_ENV:-development}
-      APP_DEBUG: ${APP_DEBUG:-true}
+      DEBUG: ${DEBUG:-true}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       API_PREFIX: ${API_PREFIX:-/api}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://mongodb:27017}
-      MONGODB_DB_NAME: ${MONGODB_DB_NAME:-dellivery_ndr_rescue}
+      MONGODB_DATABASE: ${MONGODB_DATABASE:-dellivery_ndr_rescue}
       REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
       CELERY_BROKER_URL: ${DOCKER_CELERY_BROKER_URL:-redis://redis:6379/0}
       CELERY_RESULT_BACKEND: ${DOCKER_CELERY_RESULT_BACKEND:-redis://redis:6379/1}
@@ -68,6 +68,28 @@ services:
       retries: 5
       start_period: 10s
 
+  # Sends reminders and voice fallbacks (both mocked for the pilot).
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: dellivery-ndr-worker
+    restart: unless-stopped
+    command: ["celery", "-A", "app.workers.celery_app", "worker", "--concurrency", "1", "--loglevel", "INFO"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      MONGODB_URI: ${DOCKER_MONGODB_URI:-mongodb://mongodb:27017}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
+      CELERY_BROKER_URL: ${DOCKER_CELERY_BROKER_URL:-redis://redis:6379/0}
+      CELERY_RESULT_BACKEND: ${DOCKER_CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   frontend:
     build:
       context: ./frontend
@@ -78,6 +100,7 @@ services:
       - "5173:5173"
     environment:
       VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+      VITE_APP_API_KEY: ${VITE_APP_API_KEY:-}
     depends_on:
       - backend
 

@@ -1,6 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
-import { ExternalLink, MessageCircle, Send, Truck } from "lucide-react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { MessageCircle, Send, Truck } from "lucide-react";
 import { AwbPicker } from "../components/AwbPicker";
 import { Banner, Card, Empty, inputClass } from "../components/ui";
 import {
@@ -37,24 +37,42 @@ const STATUS_TEXT: Record<TurnStatus, string> = {
   opted_out: "messages stopped",
 };
 
+/** The customer's own view, opened from a link such as /chat/AWB123?token=... */
 export function ChatPage() {
   const { awb } = useParams();
-  const navigate = useNavigate();
-  const valid = awb !== undefined && AWB_PATTERN.test(awb);
+  const [params] = useSearchParams();
+  const token = params.get("token") ?? undefined;
+
+  useEffect(() => {
+    const previous = document.title;
+    document.title = "Delivery support";
+    return () => {
+      document.title = previous;
+    };
+  }, []);
 
   return (
-    <div className="mx-auto max-w-2xl space-y-4">
-      <AwbPicker onPick={(picked) => navigate(`/chat/${encodeURIComponent(picked)}`)} />
-      {valid ? (
+    <main className="mx-auto flex h-dvh max-w-2xl flex-col sm:py-4">
+      {awb !== undefined && AWB_PATTERN.test(awb) ? (
         // The key resets drafts and pending messages when the AWB changes.
-        <ChatWindow key={awb} awb={awb} />
+        <ChatWindow key={awb} awb={awb} token={token} />
       ) : (
-        <Card>
-          <Empty title={awb ? "This is not a valid AWB" : "Choose a shipment to start"}>
-            Pick a recent AWB above, or type a new one. The agent also handles AWBs it has never seen.
-          </Empty>
+        <Card className="m-4">
+          <Empty title="This link is not valid">Please open the link from your delivery message again.</Empty>
         </Card>
       )}
+    </main>
+  );
+}
+
+/** Staff page for opening any customer chat. */
+export function ChatLauncherPage() {
+  const navigate = useNavigate();
+  return (
+    <div className="mx-auto max-w-2xl">
+      <Card title="Open a customer chat" subtitle="Any AWB works. Opening an empty chat sends the first message.">
+        <AwbPicker onPick={(awb) => navigate(`/chat/${encodeURIComponent(awb)}`)} />
+      </Card>
     </div>
   );
 }
@@ -66,7 +84,7 @@ interface PendingMessage {
   messageId?: string;
 }
 
-function ChatWindow({ awb }: { awb: string }) {
+function ChatWindow({ awb, token }: { awb: string; token?: string }) {
   const [draft, setDraft] = useState("");
   const [language, setLanguage] = useState<Language | "">("");
   const [pending, setPending] = useState<PendingMessage[]>([]);
@@ -79,7 +97,7 @@ function ChatWindow({ awb }: { awb: string }) {
 
   const { data, error, refresh } = useApi(
     `chat:${awb}`,
-    () => fetchChatHistory(awb),
+    () => fetchChatHistory(awb, token),
     (history) => (history?.turn_status === "processing" ? PROCESSING_POLL_MS : IDLE_POLL_MS),
   );
 
@@ -99,14 +117,14 @@ function ChatWindow({ awb }: { awb: string }) {
     setStarting(true);
     setStartError(null);
     try {
-      await startChatOutreach(awb);
+      await startChatOutreach(awb, token);
       await refresh();
     } catch (caught) {
       setStartError(getErrorMessage(caught));
     } finally {
       setStarting(false);
     }
-  }, [awb, refresh]);
+  }, [awb, token, refresh]);
 
   // The agent speaks first, once per opened chat. The button below allows another try.
   useEffect(() => {
@@ -127,7 +145,7 @@ function ChatWindow({ awb }: { awb: string }) {
     setDraft("");
     setPending((old) => [...old, { key, content, sentAt: new Date().toISOString() }]);
     try {
-      const { message_id } = await sendChatMessage(awb, content, language || undefined);
+      const { message_id } = await sendChatMessage(awb, content, language || undefined, token);
       setPending((old) => old.map((item) => (item.key === key ? { ...item, messageId: message_id } : item)));
       await refresh();
     } catch (caught) {
@@ -143,7 +161,7 @@ function ChatWindow({ awb }: { awb: string }) {
   };
 
   return (
-    <div className="flex h-[calc(100vh-11rem)] min-h-[28rem] flex-col overflow-hidden rounded-xl border border-slate-200 shadow-sm">
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden border-slate-200 shadow-sm sm:rounded-xl sm:border">
       <header className="flex items-center gap-3 bg-emerald-800 px-4 py-3 text-white">
         <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-600">
           <Truck className="h-5 w-5" />
@@ -165,14 +183,6 @@ function ChatWindow({ awb }: { awb: string }) {
             </option>
           ))}
         </select>
-        <Link
-          to={`/ops/${encodeURIComponent(awb)}`}
-          title="Open in operations"
-          aria-label="Open in operations"
-          className="rounded-md p-1.5 text-emerald-100 hover:bg-emerald-700"
-        >
-          <ExternalLink className="h-4 w-4" />
-        </Link>
       </header>
 
       <div ref={scroller} className="flex-1 space-y-1.5 overflow-y-auto bg-[#efeae2] px-4 py-4">

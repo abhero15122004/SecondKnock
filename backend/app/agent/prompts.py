@@ -112,6 +112,14 @@ def build_opening_message(
     return " ".join(lines)
 
 
+# The one last message after STOP. Nothing is sent after it.
+OPT_OUT_REPLIES: dict[Language, str] = {
+    Language.EN: "Done. You will not get any more messages from us.",
+    Language.HI: "ठीक है। अब आपको हमारी ओर से कोई मैसेज नहीं आएगा।",
+    Language.HINGLISH: "Theek hai. Ab aapko hamari taraf se koi message nahi aayega.",
+    Language.TA: "சரி. இனி எங்களிடமிருந்து உங்களுக்கு எந்தச் செய்தியும் வராது.",
+}
+
 # Sent as is, without the LLM, so an unconfirmed action can never be described as done.
 UNCONFIRMED_REPLIES: dict[Language, str] = {
     Language.EN: "We could not confirm this change yet. Our team will check it and update you here.",

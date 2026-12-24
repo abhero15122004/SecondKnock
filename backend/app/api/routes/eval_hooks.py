@@ -106,6 +106,7 @@ async def start_conversation(
     conversation_id = f"eval-{body.awb}-{secrets.token_hex(8)}"
     try:
         await _import_shipment(database, tms_client, body.awb, api_key)
+        await chat.ensure_conversation(database, body.awb, conversation_id, isolated=True)
         started = await chat.start_outreach(
             database, tms_client, body.awb, api_key=api_key, conversation_id=conversation_id
         )

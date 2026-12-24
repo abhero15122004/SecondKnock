@@ -7,7 +7,7 @@ import pytest
 
 from app.agent.graph import compile_agent_graph
 from app.agent.nodes import Extraction, resolve_date
-from app.agent.prompts import FALLBACK_REPLIES, build_reply_prompt, build_system_prompt
+from app.agent.prompts import FALLBACK_REPLIES, OPT_OUT_REPLIES, build_reply_prompt, build_system_prompt
 from app.agent.safety import guard_outbound_reply
 from app.agent.schemas import ActionType, BrandConfig, ExtractedEntities, Intent, Language
 
@@ -65,7 +65,8 @@ def test_stop_skips_llm_even_during_takeover():
     llm = FakeLLM()
     out = send(llm, "STOP", human_takeover=True)
     assert out["opted_out"] and out["status"] == "opted_out"
-    assert llm.calls == [] and len(out["messages"]) == 1
+    assert llm.calls == [] and [m["role"] for m in out["messages"]] == ["customer", "assistant"]
+    assert out["messages"][-1]["content"] == OPT_OUT_REPLIES[Language.EN]
 
 
 def test_takeover_and_saved_opt_out_stay_silent():
@@ -76,9 +77,10 @@ def test_takeover_and_saved_opt_out_stay_silent():
     assert out["opted_out"] and llm.calls == []
 
 
-def test_llm_opt_out_sends_no_reply():
+def test_llm_opt_out_is_confirmed_once():
     out = send(FakeLLM(("en", "opt_out", {})), "I never want to hear from you")
-    assert out["opted_out"] and len(out["messages"]) == 1
+    assert out["opted_out"]
+    assert [m["content"] for m in out["messages"][1:]] == [OPT_OUT_REPLIES[Language.EN]]
 
 
 def test_known_fields_are_kept_across_turns():
@@ -189,3 +191,41 @@ def test_fallbacks_are_safe_and_prompt_has_brand_config(language):
     assert all(part in prompt for part in ("friendly", "reattempt, address_update, rto", "en, hi, hinglish, ta"))
     assert "none" in build_system_prompt("now", None)
     assert "reschedule" in build_system_prompt("now", Intent.RESCHEDULE)
+
+
+# --- Known city --------------------------------------------------------------
+
+
+def _address(**entities):
+    return ("en", "address_correction", {"address_line1": "[ADDRESS_1]", **entities})
+
+
+def test_shipment_city_is_used_instead_of_asking():
+    out = send(FakeLLM(_address(pincode="411002")), "it is 12 lotus villa, 411002",
+               known_city="Pune", known_pincode="411001")
+    assert out["missing_fields"] == [] and out["outcome"].action is ActionType.ADDRESS_UPDATE
+    assert out["entities"].city == "Pune"
+
+
+def test_only_the_pincode_is_asked_when_the_city_is_known():
+    store, llm = Store(), FakeLLM(_address(), ("en", "other", {"pincode": "411002"}))
+    assert send(llm, "it is 12 lotus villa", store, known_city="Pune")["missing_fields"] == ["pincode"]
+    assert send(llm, "411002", store, known_city="Pune")["entities"].city == "Pune"
+
+
+def test_city_is_asked_when_the_pincode_is_from_elsewhere():
+    known = {"known_city": "Pune", "known_pincode": "411001"}
+    store = Store()
+    llm = FakeLLM(_address(pincode="560001"), ("en", "other", {"city": "Bengaluru"}))
+    assert send(llm, "it is 12 lotus villa, 560001", store, **known)["missing_fields"] == ["city"]
+    assert send(llm, "Bengaluru", store, **known)["entities"].city == "Bengaluru"
+
+
+def test_customer_city_wins_over_the_shipment():
+    out = send(FakeLLM(_address(city="Mumbai", pincode="400001")), "it is 12 lotus villa", known_city="Pune")
+    assert out["entities"].city == "Mumbai"
+
+
+@pytest.mark.parametrize("language", list(Language))
+def test_opt_out_replies_are_safe(language):
+    assert guard_outbound_reply(OPT_OUT_REPLIES[language])[0]
