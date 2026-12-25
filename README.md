@@ -4,12 +4,48 @@ An AI agent that contacts customers after a failed delivery (NDR), in English, H
 
 > **Pilot release.** WhatsApp and voice sending are simulated. Read [Known limitations](#known-limitations) before using it with real customers.
 
+## Live demo
+
+**Link:** _not deployed yet_
+
+### Test logins
+
+**No login is needed.** The demo is open, so every page works straight away, including in an incognito window.
+
+| Page | Who uses it |
+|---|---|
+| `/ops` | NDR desk: live list, filters, metrics. Open a shipment to read its chat and take over |
+| `/chat/<AWB>` | Customer. Copy an AWB from the list and write in English, Hindi, Hinglish or Tamil |
+| `/settings` | Brand settings: tone, allowed actions, languages |
+
+All data comes from the hackathon's TMS sandbox. `STOP` cannot be undone in the TMS, so use a shipment you do not need again.
+
+## Feature status
+
+| | Feature | Status |
+|---|---|---|
+| M1 | Discovery note | Done: [docs/discovery.md](docs/discovery.md) |
+| M2 | TMS client: retries, backoff, rate limit, paging, safe repeat writes | Done |
+| M3 | Agent: opening per failure reason, four languages, slot, address with pincode check, prepaid, read-back, polite closing | Done |
+| M3 | One reminder when there is no reply | Done, needs the Celery worker. Shown in the web chat |
+| M4 | TMS write-back and a timeline per shipment | Done |
+| M5 | Ops console: list, filters, chat view, takeover, metrics | Done |
+| M6 | PII masking, no refund or discount promises, STOP | Done. Landmarks are not masked, see [Open legal question](#open-legal-question) |
+| G1 | Evaluation on the 300 sample conversations, cost per rescue | Done: 300/300 with gpt-4o-mini on a simulated TMS, about ₹0.03 of OpenAI cost per rescue. [Report](docs/eval_report.md) |
+| G2 | Settings per brand | Done |
+| Bonus | Pincode serviceability check | Done |
+| Bonus | Replies in Tamil and Hindi script | Done |
+| Bonus | Voice call to customers who do not reply | **Simulated.** The step runs and is logged, but nobody is called |
+| | Real WhatsApp messages | **Not built.** The channel is a web chat |
+
+The 300 conversations were also used while improving the agent, so that score is not from unseen data. On 30 conversations written afterwards, the first run scored [29/30](docs/unseen_eval_report.md), and [30/30](docs/unseen_eval_rerun_report.md) after a fix.
+
 ## Documentation
 
 - [Discovery note](docs/discovery.md)
 - [TMS API discovery](docs/tms_api_discovery.md)
 - [Evaluation report](docs/eval_report.md) and [how to run it](evaluation/README.md)
-- [Architecture](docs/architecture.md) and [database design](docs/database_design.md)
+- [Architecture, data model and trade-offs](ARCHITECTURE.md)
 
 ## Architecture
 
@@ -27,7 +63,7 @@ An AI agent that contacts customers after a failed delivery (NDR), in English, H
 - **No double booking.** Each write has an idempotency key. If a TMS response is lost, the shipment is checked before anything is sent again.
 - **Safety.** STOP is detected without the LLM, confirmed once, and mutes all of the customer's shipments. Replies promising refunds, discounts or free delivery are blocked.
 
-[More detail](docs/architecture.md).
+[More detail](ARCHITECTURE.md).
 
 ## Local setup
 
@@ -184,6 +220,20 @@ The smoke test needs the API, MongoDB and Redis running, plus TMS and OpenAI key
 
 Phone numbers, emails, payment IDs, house numbers and street names are masked before text goes to OpenAI. **Public landmarks (such as a bank, school or temple) are not masked**, because the agent needs them to correct addresses, and a name typed into the chat is not detected. The client's rule is that no customer addresses reach third-party AI logs, so their legal team should approve this before launch.
 
+## AI usage log
+
+**In the product:** OpenAI `gpt-4o-mini` reads each customer message and phrases some replies. It never writes to the TMS.
+
+**While building:**
+
+| Date | Tool | Used for |
+|---|---|---|
+| 21–23 Dec 2026 | _To be filled in by the author_ | Project setup, TMS client, first agent, chat and console |
+| 24 Dec 2026 | Claude Code (Claude Opus 5.6) | Project review against the brief, agent fixes, read-back before TMS writes, evaluation runner and unseen test set, outreach and reminders, console changes, tests, CI, documentation |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Bug review and fixes (opt-outs, repeat failures, unclear replies, Hinglish detection), tests, deployment checks, `ARCHITECTURE.md`, this log |
+
+**How it was used:** the author set the tasks, chose the scope, tested the app by hand, reported bugs, approved the paid model runs, and decided what to publish and deploy. Claude Code wrote code, tests and documents from those instructions. The checks were the automated tests, the evaluation on labelled conversations and trials against the TMS sandbox.
+
 ## Repository
 
 | Path | Contents |
@@ -193,4 +243,5 @@ Phone numbers, emails, payment IDs, house numbers and street names are masked be
 | `evaluation/` | Benchmark on 300 labelled conversations |
 | `scripts/` | Smoke test and dataset analysis |
 | `datasets/` | `raw/` is supplied data (ignored by Git), `analysis/` holds statistics without personal data |
-| `docs/` | Discovery notes, architecture, evaluation report |
+| `ARCHITECTURE.md` | Diagrams, data model, trade-offs |
+| `docs/` | Discovery note, TMS contract, evaluation reports |
