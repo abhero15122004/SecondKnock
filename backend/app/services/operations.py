@@ -9,14 +9,17 @@ from collections import Counter
 from datetime import datetime, timezone
 from typing import Any
 
+from pymongo import DESCENDING
 from pymongo.asynchronous.database import AsyncDatabase
 
 from app.agent.schemas import ActionType
 from app.core.config import Settings
 from app.integrations.tms.client import TMSClient
 from app.services.opt_outs import customer_key, record_opt_out
+from app.services.resolution import OperationStatus
 from app.services.timeline import COLLECTION as TIMELINE
 from app.services.timeline import TimelineStage, record_stage, safe_metadata
+from app.workers.reminders import block_reason, cancel_reminder
 
 # Fields copied when present. Any reason_code is accepted as is.
 _EVENT_FIELDS = (
@@ -95,7 +98,8 @@ async def save_event(
                 "updated_at": now,
             },
             "$setOnInsert": {
-                "status": "ingested", "created_at": now, **({"outreach_status": "pending"} if outreach else {})
+                "status": "ingested", "created_at": now,
+                **({"outreach_status": "pending", "outreach_tries": 0} if outreach else {})
             },
         },
         upsert=True,
@@ -110,7 +114,48 @@ async def save_event(
             metadata={"source": "tms_poll", "reason_code": event.get("reason_code"),
                       "attempt_no": event.get("attempt_no")},
         )
+        if not closed and await _failed_again(database, awb, event_id):
+            await _start_next_chat(database, awb, event_id)
     return is_new
+
+
+async def _failed_again(database: AsyncDatabase, awb: str, event_id: str) -> bool:
+    """Return True when an earlier delivery of this parcel failed too, or was already rebooked by us."""
+    if event_id.startswith("sha256:"):
+        return False  # without an id, a changed remark would look like another failure
+    rebooked = {
+        "awb": awb, "operation_type": ActionType.REATTEMPT.value, "status": OperationStatus.SUCCEEDED.value,
+    }
+    return bool(
+        await database["ndr_events"].find_one({"awb": awb, "ndr_event_id": {"$ne": event_id}})
+        or await database["tms_operations"].find_one(rebooked)
+    )
+
+
+async def _start_next_chat(database: AsyncDatabase, awb: str, event_id: str) -> None:
+    """Give a parcel that failed again an empty chat, so its customer gets a new opening message.
+
+    A chat that is empty, stopped, with a person or being answered right now stays the current one.
+    """
+    conversations, now = database["conversations"], datetime.now(timezone.utc)
+    old = await conversations.find_one({"awb": awb}, sort=[("created_at", DESCENDING)])
+    if not old or old.get("turn_status") == "processing" or block_reason(old) not in (None, "resolved", "closed"):
+        return
+    if not await database["messages"].find_one({"conversation_id": old["conversation_id"]}):
+        return
+    await cancel_reminder(database, old["conversation_id"], "delivery_failed_again")
+    changes = {"needs_human": False} | ({} if old.get("status") == "resolved" else {"status": "closed"})
+    await conversations.update_one({"conversation_id": old["conversation_id"]}, {"$set": changes})
+    # Named after the event, so saving the event twice cannot make two.
+    conversation_id = f"conv-{awb}-{hashlib.sha256(event_id.encode()).hexdigest()[:8]}"
+    defaults = {
+        "awb": awb, "ndr_event_id": event_id, "status": "open", "turn_status": "idle", "human_takeover": False, "opted_out": False,
+        "isolated": False, "created_at": now, "updated_at": now,
+        # A person still has to update the phone number.
+        **{name: bool(old.get("contact_change")) for name in ("contact_change", "needs_human")},
+    }
+    await conversations.update_one({"conversation_id": conversation_id}, {"$setOnInsert": defaults}, upsert=True)
+    await database["shipments"].update_one({"awb": awb, "status": "in_progress"}, {"$set": {"status": "pending"}})
 
 
 async def save_shipment(
@@ -118,7 +163,7 @@ async def save_shipment(
 ) -> None:
     """Upsert a shipment from `read_tms_fields`. `reopen` makes a resolved one pending again.
 
-    With `closed`, a shipment we did not know starts as resolved.
+    With `closed`, a shipment nobody is working on is resolved, unless another of its NDRs is open.
     """
     now = datetime.now(timezone.utc)
     changes = {name: fields[name] for name in (*_SHIPMENT_FIELDS, "customer_key") if name in fields}
@@ -126,6 +171,11 @@ async def save_shipment(
     current = await database["shipments"].find_one({"awb": awb})
     if reopen and (current or {}).get("status") == "resolved":
         changes["status"] = "pending"
+    elif (
+        closed and current and current.get("status") == "pending"
+        and not await database["ndr_events"].find_one({"awb": awb, "tms_status": "open"})
+    ):
+        changes["status"] = "resolved"
     else:
         defaults["status"] = "resolved" if closed else "pending"
     await database["shipments"].update_one(

@@ -141,7 +141,8 @@ def shipment_reflects(
         if action in (ActionType.REATTEMPT, ActionType.ADDRESS_UPDATE):
             found = wanted <= set(scalars.values())
         elif action is ActionType.PREPAID:
-            found = any(v == "prepaid" and (k == "mode" or "payment" in k) for k, v in scalars.items())
+            # "PREPAID_PENDING" once the payment link is sent.
+            found = any(v.startswith("prepaid") and (k == "mode" or "payment" in k) for k, v in scalars.items())
         elif action is ActionType.RTO:
             found = any(v.startswith(("rto", "return_to_origin")) for v in labels)
         else:
@@ -267,17 +268,21 @@ async def execute_tms_resolution(
     conversation_id: str | None = None,
     tenant_id: str | None = None,
     api_key: str | None = None,
+    ndr_event_id: str | None = None,
 ) -> ResolutionResult:
     """Apply an action in the TMS at most once and report whether it is confirmed.
 
     `tenant_id` separates TMS accounts that use the same AWB, so that one account's
-    finished operation is never taken for another's.
+    finished operation is never taken for another's. `ndr_event_id` does the same for a delivery
+    that failed again: booking the same day and slot once more is a new request.
     """
     if action_type not in REQUIRED_PAYLOAD:
         raise ValueError(f"{action_type.value} is not a TMS action")
     awb, payload = awb.strip(), _normalize(payload)
     operations = database["tms_operations"]
     keyed = {**payload, "tenant": tenant_id} if tenant_id else payload
+    if ndr_event_id:
+        keyed = {**keyed, "ndr": ndr_event_id}
     base_key = key = compute_idempotency_key(awb, action_type, keyed)
 
     missing = [field for field in REQUIRED_PAYLOAD[action_type] if not payload.get(field)]
@@ -322,7 +327,7 @@ async def execute_tms_resolution(
                     "started_after": _sequence(latest),
                     "last_error": None,
                     # The payload is what reconcile_unknown_operations looks for in the TMS.
-                    "metadata": {"base_key": base_key, "payload": payload},
+                    "metadata": {"base_key": base_key, "payload": payload, "ndr_event_id": ndr_event_id},
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -340,8 +345,8 @@ async def execute_tms_resolution(
                 return await _finish(
                     operations, awb, tenant_id, action_type, key, OperationStatus.UNKNOWN, error=f"reconcile:{exc.error_code}"
                 )
-            # After a supersede, history also holds the older identical request, so it proves nothing.
-            if shipment_reflects(shipment, action_type, payload, include_history=not superseded):
+            # After a supersede or another failure, history also holds the older identical request, so it proves nothing.
+            if shipment_reflects(shipment, action_type, payload, include_history=not (superseded or ndr_event_id)):
                 return await _finish(
                     operations, awb, tenant_id, action_type, key, OperationStatus.SUCCEEDED, response=shipment, reconciled=True
                 )
@@ -387,7 +392,7 @@ async def _recheck(
 
     shipment = await tms_client.get_shipment(awb)
     # A request repeated after a change has an older twin in the history, which proves nothing.
-    repeated = metadata.get("base_key") not in (None, key)
+    repeated = metadata.get("base_key") not in (None, key) or bool(metadata.get("ndr_event_id"))
     if not shipment_reflects(shipment, action, payload, include_history=not repeated):
         return False
     await _finish(

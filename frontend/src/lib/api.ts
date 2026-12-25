@@ -132,6 +132,8 @@ export interface ShipmentFilters {
   language?: string;
   status?: string;
   needs_human?: boolean;
+  /** Only shipments with a chat, latest activity first. */
+  has_chat?: boolean;
   date_from?: string;
   date_to?: string;
   limit?: number;

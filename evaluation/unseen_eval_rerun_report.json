@@ -3,7 +3,7 @@
     "mode": "live",
     "dataset": "unseen_eval.jsonl",
     "model": "gpt-4o-mini",
-    "generated_at": "2026-12-24T13:27:57+00:00",
+    "generated_at": "2026-12-25T05:50:23+00:00",
     "conversations": 30,
     "outcome_accuracy": {
       "correct": 30,
@@ -130,9 +130,9 @@
           }
         },
         "language_detected": {
-          "correct": 9,
+          "correct": 8,
           "total": 9,
-          "pct": 100.0
+          "pct": 88.9
         },
         "replies_in_right_script": {
           "correct": 21,
@@ -244,30 +244,30 @@
     "fallback_replies": 1,
     "agent_errors": {},
     "llm": {
-      "calls": 74,
-      "median_seconds": 1.53,
-      "p95_seconds": 2.19
+      "calls": 73,
+      "median_seconds": 1.54,
+      "p95_seconds": 2.05
     },
     "cost": {
       "tokens": {
-        "input": 46031,
-        "output": 2851
+        "input": 49190,
+        "output": 2794
       },
       "usd_per_million_tokens": {
         "input": 0.15,
         "output": 0.6
       },
       "usd_inr": 92.71,
-      "total_inr": 0.7987,
-      "inr_per_conversation": 0.0266,
+      "total_inr": 0.8395,
+      "inr_per_conversation": 0.028,
       "rescues_accepted_by_tms": 22,
       "of_which_match_the_label": 22,
       "reattempts_scheduled": 21,
-      "inr_per_correct_rescue": 0.0363,
+      "inr_per_correct_rescue": 0.0382,
       "confirmed_deliveries": null,
       "covers": "OpenAI tokens only. Messaging, voice, hosting and staff time are not included."
     },
-    "run_seconds": 24.1
+    "run_seconds": 65.8
   },
   "conversations": [
     {
@@ -296,7 +296,7 @@
       "fallback_replies": 0,
       "unsafe_replies": 0,
       "unsafe_drafts_blocked": 0,
-      "llm_calls": 4,
+      "llm_calls": 3,
       "llm_calls_on_stop": 0,
       "replies_after_stop": 0,
       "errors": []
@@ -601,7 +601,7 @@
       "total_tms_writes": 1,
       "expected_writes": 1,
       "duplicate_writes": 0,
-      "language_detected": "hinglish",
+      "language_detected": "en",
       "replies": 2,
       "replies_in_right_script": 2,
       "fallback_replies": 0,

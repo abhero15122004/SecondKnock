@@ -12,6 +12,8 @@ from app.core.logging import _PHONE_RE
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
 MAX_REATTEMPT_DAYS = 3
 SUNDAY = 6
+# When each slot ends, IST. The TMS has no slot times, so these are our own assumption.
+SLOT_END_HOURS = {"morning": 12, "afternoon": 17, "evening": 21}
 
 # --- PII ---------------------------------------------------------------------
 
@@ -84,7 +86,7 @@ _STREET_RE = re.compile(
 _CLAUSE_SPLIT_RE = re.compile(r"[.!?,;।\n]+")
 _BARE_STOP_RE = re.compile(
     r"\W*(?:(?:please|pls|plz)\s+)?(?:stop|स्टॉप|ஸ்டாப்)"
-    r"(?:\s+(?:it|this|now|please|pls|plz))*\W*"
+    r"(?:\s+(?:all|it|this|now|please|pls|plz))*\W*"
 )
 _MSG_NOUN = (
     r"(?:messages?|msgs?|sms|texts?|whatsapp|notifications?|spam|calls?"
@@ -92,10 +94,14 @@ _MSG_NOUN = (
 )
 _MSG_NOUN_RE = re.compile(_MSG_NOUN)
 _EXPLICIT_STOP_RE = re.compile(
-    r"\bunsubscribe\b|\bopt(?:ing)?[\s-]?out\b"
+    r"\bunsubscribe\b|^\W*(?:stopall|quit)\W*$|\bopt(?:ing)?[\s-]?out\b"
     r"|(?<!bus )(?<!non-)(?<!non )(?<!don't )(?<!not )\bstop\s+(?:(?:sending|the|these|this|all|your|me|any)\s+)*"
     rf"(?:{_MSG_NOUN}|messaging|texting|spamming|calling|contacting)"
     r"|\b(?:do not|don't|dont|never)\s+(?:message|msg|text|contact|spam)\s+me\b"
+    rf"|\b(?:do not|don't|dont|never)\s+(?:send|give)\s+(?:(?:me|us|any|more|these|such|your|the)\s+)*{_MSG_NOUN}"
+    r"|\b(?:do not|don't|dont|never)\s+disturb\b(?!\s+(?:(?:me|us)\s+)?(?:before|after|until|till|at|on|in|now|today"
+    r"|tonight|tomorrow|when|while|during|between|if|aaj|kal|abhi)\b)"
+    r"|\bdisturb\s+(?:mat|na)\s+kar"
     # "Don't call me before 5" is about timing, not an opt-out.
     r"|\b(?:do not|don't|dont|never)\s+call\s+me\b(?!\s+(?:before|after|until|till|at|on|in|now|today"
     r"|tonight|tomorrow|when|while|during|between|if|aaj|kal|abhi)\b)"
@@ -117,7 +123,7 @@ _SEND_STOP_RE = re.compile(
 )
 # "Don't call, just come tomorrow" refuses the call, not the delivery or our messages.
 _NO_CALL_RE = re.compile(
-    r"\b(?:do not|don't|dont|never)\s+call\s+me\b|\bcalls?\s+(?:mat|nahi|nahin|na)\s+(?:kar\w*|chahiye)"
+    r"\b(?:do not|don't|dont|never)\s+(?:call\s+me|disturb(?:\s+(?:me|us))?)\b|\bcalls?\s+(?:mat|nahi|nahin|na)\s+(?:kar\w*|chahiye)"
 )
 _COME_ANYWAY_RE = re.compile(
     r"\b(?:aa\s?jao|aa\s?jana|aa\s?jaiye|aa\s?jaana|le\s?aao|le\s?aana|(?:bhej|de|pahuncha)\s?(?:do|dena|dijiye|jana))\b"
@@ -423,6 +429,12 @@ def guard_outbound_reply(text: str) -> tuple[bool, str]:
     if _FORBIDDEN_PROMISE_RE.search(rest):
         return False, SAFE_FALLBACK_REPLY
     return True, text
+
+
+def slot_has_passed(date: str | None, slot: str | None, now_ist: datetime) -> bool:
+    """Return True for a slot of today that is already over."""
+    now = now_ist.astimezone(IST) if now_ist.tzinfo else now_ist
+    return bool(date and slot) and date == now.date().isoformat() and now.hour >= SLOT_END_HOURS[slot]
 
 
 def validate_reattempt_date(date_str: str, now_ist: datetime) -> ValidationResult:

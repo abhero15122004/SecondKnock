@@ -54,6 +54,7 @@ async def list_shipments(
     language: Language | None = None,
     status: str | None = None,
     needs_human: Annotated[bool, Query(description="Only cases flagged for a person, escalated or taken over")] = False,
+    has_chat: Annotated[bool, Query(description="Only shipments with a chat, latest chat activity first")] = False,
     date_from: Annotated[date | None, Query(description="First day, IST")] = None,
     date_to: Annotated[date | None, Query(description="Last day, IST, included")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -94,15 +95,27 @@ async def list_shipments(
             own = await database["shipments"].find_one({**scope.query, "brand_name": brand})
             if own is None:
                 raise forbidden("The requested brand does not match your scope.")
-        page["total"] = await database["shipments"].count_documents(query)
+        if has_chat:
+            chats = await database["conversations"].find({}, {"awb": 1, "updated_at": 1}).to_list(length=None)
+            active = {}
+            for chat in chats:
+                if chat.get("awb") and chat.get("updated_at"):
+                    active[chat["awb"]] = max(chat["updated_at"], active.get(chat["awb"], chat["updated_at"]))
+            query = {"$and": [*clauses, {"awb": {"$in": sorted(active)}}]}
+            matching = await database["shipments"].find(query, {"awb": 1}).to_list(length=None)
+            recent = sorted((s["awb"] for s in matching), key=lambda awb: active[awb], reverse=True)
+            query, total = {"awb": {"$in": recent[skip : skip + limit]}}, len(recent)
+        page["total"] = total if has_chat else await database["shipments"].count_documents(query)
         cursor = (
             database["shipments"]
             .find(query)
             .sort([("created_at", DESCENDING), ("_id", DESCENDING)])
-            .skip(skip)
+            .skip(0 if has_chat else skip)
             .limit(limit)
         )
         shipments = await cursor.to_list(length=limit)
+        if has_chat:
+            shipments.sort(key=lambda shipment: active[shipment["awb"]], reverse=True)
         found = (
             database["conversations"]
             .find({"awb": {"$in": [shipment["awb"] for shipment in shipments]}})

@@ -11,12 +11,10 @@ export function ConversationsPage() {
   const navigate = useNavigate();
   const { data, error } = useApi(
     "conversations",
-    () => fetchShipments({ limit: RECENT_LIMIT }),
+    () => fetchShipments({ has_chat: true, limit: RECENT_LIMIT }),
     () => 10000,
   );
-  const chats = (data?.items ?? [])
-    .filter((item) => item.conversation)
-    .sort((a, b) => (b.conversation?.updated_at ?? "").localeCompare(a.conversation?.updated_at ?? ""));
+  const chats = (data?.items ?? []).filter((item) => item.conversation);
 
   return (
     <div className="space-y-6">
@@ -26,7 +24,7 @@ export function ConversationsPage() {
         </div>
       </Card>
 
-      <Card title="Conversations" subtitle={`From the ${RECENT_LIMIT} newest shipments`}>
+      <Card title="Conversations" subtitle={data && data.total > RECENT_LIMIT ? `Latest ${RECENT_LIMIT} of ${data.total}` : "Latest first"}>
         {error ? <Banner tone="error">{getErrorMessage(error)}</Banner> : null}
         {!data && !error && <Loading label="Loading conversations..." />}
         {data && chats.length === 0 && (

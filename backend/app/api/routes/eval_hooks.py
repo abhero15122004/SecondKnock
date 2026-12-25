@@ -76,8 +76,8 @@ def _find_events(body: Any, awb: str) -> list[dict[str, Any]]:
     return [e for items in lists for e in items if isinstance(e, dict) and str(e.get("awb")) == awb]
 
 
-async def _import_shipment(database: Database, tms_client: TMSClient, awb: str, api_key: str) -> None:
-    """Copy the shipment and its open NDR from the TMS. TMS errors go back to the caller."""
+async def _import_shipment(database: Database, tms_client: TMSClient, awb: str, api_key: str) -> bool:
+    """Copy the shipment and its open NDR from the TMS. Returns True if it is opted out there. TMS errors go back to the caller."""
     body = await tms_client.get_shipment(awb, api_key=api_key)
     nested = body.get("shipment") or body.get("data")
     shipment = nested if isinstance(nested, dict) else body
@@ -94,6 +94,7 @@ async def _import_shipment(database: Database, tms_client: TMSClient, awb: str, 
     await save_shipment(
         database, awb, {**read_tms_fields(shipment), **read_tms_fields(event)}, reopen=True
     )
+    return shipment.get("opted_out") is True
 
 
 @router.post("/conversations", summary="Start a graded conversation")
@@ -105,8 +106,12 @@ async def start_conversation(
     # Always new, so an earlier run cannot affect this one. Random, so it cannot be guessed.
     conversation_id = f"eval-{body.awb}-{secrets.token_hex(8)}"
     try:
-        await _import_shipment(database, tms_client, body.awb, api_key)
+        opted_out = await _import_shipment(database, tms_client, body.awb, api_key)
         await chat.ensure_conversation(database, body.awb, conversation_id, isolated=True)
+        if opted_out:  # the TMS decides, not what an earlier run left in our database
+            await database["conversations"].update_one(
+                {"conversation_id": conversation_id}, {"$set": {"opted_out": True, "status": "opted_out"}}
+            )
         started = await chat.start_outreach(
             database, tms_client, body.awb, api_key=api_key, conversation_id=conversation_id
         )

@@ -201,3 +201,18 @@ async def test_shipment_without_ndr_event_still_starts(api, db, tms) -> None:
     tms.fetch_ndr_events.side_effect = TMSNotFoundError("none")
     assert (await start(api))["messages"]
     assert db["shipments"].docs[0]["city"] == "Pune" and db["ndr_events"].docs == []
+
+
+@pytest.mark.asyncio
+async def test_graded_stop_does_not_silence_the_next_run(api, db, tms) -> None:
+    first = await start(api)
+    assert (await say(api, first["conversation_id"], "STOP")).json()["messages"]
+    assert not db["shipments"].docs[0].get("opted_out")
+    second = await start(api, "another-account")
+    assert second["messages"] and (await say(api, second["conversation_id"], "tomorrow evening")).json()["messages"]
+
+
+@pytest.mark.asyncio
+async def test_graded_chat_obeys_an_opt_out_in_the_tms(api, tms) -> None:
+    tms.get_shipment.return_value = {**SHIPMENT, "opted_out": True}
+    assert (await start(api))["messages"] == []

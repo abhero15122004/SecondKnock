@@ -35,10 +35,12 @@ from app.agent.safety import (
     restore_address,
     split_landmark,
     restore_tokens,
+    slot_has_passed,
     validate_reattempt_date,
 )
 from app.agent.schemas import (
     ActionType,
+    DeliverySlot,
     ExtractedEntities,
     Intent,
     Language,
@@ -202,6 +204,60 @@ _ADDRESS_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# What may follow a "yes": the delivery, its day and slot, the address, the payment or the return.
+_ABOUT_ACTION_RE = re.compile(
+    r"\b(?:deliver\w*|send|bring|come|book\w*|schedule\w*|update\w*|proceed|return\w*|wa?a?pa?s|cancel\w*|seller|back"
+    r"|pay|payment|online|link|upi|cash|cod|parcel|package|order|address|pata|date|day|time|slot|details?"
+    r"|i|we|me|my|this|the|a|for|on|at|by|in|to|of|then|so|and|now|all|want|need|works?|will|be|am|are|there|here|home"
+    r"|available|good|great|fine|noted|agree\w*|soon|asap|quickly|early|next|day after"
+    r"|morning|afternoon|evening|subah|dopahar|dop[ae]hr|sha+m|raat|kaalai|madhiyam|maalai"
+    r"|jan\w*|feb\w*|mar(?:ch)?|apr\w*|may|june?|july?|aug\w*|sep\w*|oct\w*|nov\w*|dec\w*|\d+(?:st|nd|rd|th|am|pm)?|am|pm|baje"
+    r"|bhai|bhaiya|bhej\w*|kar\w*|do|den|dena|dijiye|dijie|dijiyega|de|chahiye|aa|aao|aana|jao|jana|jaiye|jaldi|le"
+    r"|ko|ke|ki|ka|mein|me|par|pe|se|hi|yeh|ye|yahi|wahi|mujhe|mera|meri|humein|ghar|rahunga|rahungi|hoon|hun)\b"
+    r"|डिलीवर\S*|डिलिवर\S*|भेज\S*|कर\S*|चाहिए|सुबह|दोपहर|शाम|(?<!\S)(?:में|को|के|की|का|पर|से|ही|यह|ये|यही|मुझे|मेरा|मेरी|दो|दें|दीजिए|दीजिये"
+    r"|आ|आइए|आओ|जाइए|जाओ|जाना|वापस|पार्सल|पता|ऑर्डर|ऑनलाइन|पेमेंट|लिंक|अपडेट|बुक|बजे|जल्दी|घर|भाई|भैया)(?=[\s.,!।]|$)"
+    r"|வேண்டும்|காலை|மதியம்|மாலை|மறுநாள்|(?:திங்கட்|செவ்வாய்|புதன்|வியாழக்|வெள்ளிக்|சனிக்)?கிழமை|வாருங்கள்|வாங்க|அனுப்பு\S*|டெலிவரி"
+    r"|கொண்டு\s*வா\S*|திருப்பி|பார்சல்\S*|முகவரி\S*|ஆன்லைன்\S*",
+    re.IGNORECASE,
+)
+# "Ok, I will tell you later" agrees to nothing.
+_UNDECIDED_RE = re.compile(
+    r"\b(?:let me|later|maybe|perhaps|might|ask|think|check|tell|see|confirm later|dekh\w*|soch\w*|puch\w*|pooch\w*|bata\w*|baad)\b"
+    r"|सोच|पूछ|देख|बता|बाद\s+में|யோசி|கேட்|பிறகு|அப்புறம்|சொல்கிறேன்|சொல்றேன்",
+    re.IGNORECASE,
+)
+
+# "Who won the match", "ek accha phone batao": asked of us, so it does not explain a missed call.
+_ASKING_RE = re.compile(
+    r"[?？]|\b(?:who|what|which|when|where|why|how|recommend|suggest|tell me|kaun|kya|kaise|kahan|kitna|kitne|bata\s?(?:o|do|iye|ao))\b"
+    r"|(?:कौन|क्या|कैसे|कहाँ|कहां|कितन)|बताओ|बताइए|बता\s*दो|சொல்லுங்கள்|பரிந்துரை|யார்|என்ன|எப்படி|எங்கே",
+    re.IGNORECASE,
+)
+_PAY = r"(?:\bpay(?:ments?|ing)?\b|\bbhugtan\b|\bpais[ae]\b|भुगतान|पेमेंट|पेमेन्ट|पैसे|பணம்|செலுத்த|கட்டண|பேமெண்ட்)"
+_ONLINE = r"(?:\bonline\b|\bupi\b|\b(?:gpay|google pay|phonepe|paytm)\b|ऑनलाइन|यूपीआई|ஆன்லைன்)"
+_PAY_ONLINE_RE = re.compile(
+    rf"{_ONLINE}.{{0,30}}?{_PAY}|{_PAY}.{{0,30}}?{_ONLINE}|\bpayment link\b|पेमेंट लिंक", re.IGNORECASE
+)
+# "I can't pay online", "online payment nahi karna", "I already paid online".
+_NOT_PAY_ONLINE_RE = re.compile(
+    r"\b(?:don['’]?t|do not|can['’]?t|cannot|can not|won['’]?t|not|never)\s+(?:\w+\s+){0,3}(?:pay|online)"
+    rf"|(?:{_ONLINE}|{_PAY}).{{0,30}}?(?:\b(?:nahi|nahin|mat|not|fail\w*)\b|नहीं|मत|வேண்டாம்|முடியாது|இல்லை)"
+    r"|\b(?:already|paid|kar di(?:ya|a)|ho ga?ya)\b|कर\s*दिया|हो\s*गया|செலுத்திவிட்டேன்",
+    re.IGNORECASE,
+)
+
+# Hindi in Roman letters. One of these words is enough. Words that are also English ("main", "hi", "do",
+# "band", "mat") are left out.
+_HINDI_WORD_RE = re.compile(
+    r"\b(?:nahi|nahin|nhi|hai|hain|hoon|tha|thi|kar(?:o|na|do|dena|unga|enge)|kijiye|karwa\w*|chahiye|bhej\w*|kal|parso|aaj|abhi"
+    r"|subah|sha+m|dopahar|dopehar|mujhe|mera|meri|mere|maine|humara|hamara|humein|hume|aap|aapka|aapke|aapki|yeh|woh|kya|kyun|kyu"
+    r"|kaun|kaise|kab|kahan|bata\s?(?:o|do|iye|na)|wapas|vapas|galat|sahi|haa?n|haanji|theek|thik|accha|acha|lekin|magar|toh"
+    r"|lunga|lungi|dunga|dungi|dena|dijiye|jao|aao|aana|jaiye|shukriya|dhanyavaad|rakh\w*|mein|bahut|bohot|kuch|baad|raat|tum|bekaa?r|rehne)\b",
+    re.IGNORECASE,
+)
+# Also found in the names of places ("Chai ki Tapri"), so two are needed.
+_HINDI_PARTICLE_RE = re.compile(r"\b(?:ka|ke|ki|ko|paas|pe|se|bhai|bhaiya|ghar|pata)\b", re.IGNORECASE)
+
 
 class Extraction(BaseModel):
     """Structured LLM output for one customer turn."""
@@ -293,13 +349,20 @@ def _plain_answer(text: str) -> bool | None:
 def _confirms(text: str, action: ActionType) -> bool:
     """Return True when the customer agrees to the action that was read back.
 
-    "Yes" with more words counts unless they hold back or ask something. For a return, which
-    cannot be undone, they must be about the return: "yes, I want it" is not a yes to that.
+    More words may follow only if they are about the action ("yes, deliver tomorrow") or a phone
+    number. Anything else ("ok, let me ask my wife") is not a yes, and the action is read back again.
+    For a return, which cannot be undone, they must be about the return: "yes, I want it" is not a yes to that.
     """
     if (answer := _plain_answer(text)) is not None:
         return answer
-    if "?" in text or not _YES_RE.match(text) or _HOLD_RE.search(text):
+    if "?" in text or not _YES_RE.match(text) or _HOLD_RE.search(text) or _UNDECIDED_RE.search(text):
         return False
+    if not _mentions_contact_change(text):
+        rest = text
+        for pattern in (_ONLY_YES_RE, _CLOSING_RE, _RELATIVE_DAY_RE, *_WEEKDAY_RES, _ABOUT_ACTION_RE):
+            rest = pattern.sub(" ", rest)
+        if re.search(r"\w", rest):
+            return False
     return bool(_RETURN_RE.search(text)) if action is ActionType.RTO else not _CANCEL_RE.search(text)
 
 
@@ -351,6 +414,14 @@ def _mentions_contact_change(text: str) -> bool:
     )
 
 
+def _asks_to_pay_online(text: str) -> bool:
+    """Return True for a clear wish to pay online: "No cash. Can I pay online?"."""
+    clauses = re.split(r"[.!?,;।\n]+", text)
+    return any(_PAY_ONLINE_RE.search(clause) for clause in clauses) and not any(
+        _NOT_PAY_ONLINE_RE.search(clause) for clause in clauses if _PAY_ONLINE_RE.search(clause)
+    )
+
+
 def _only_contact_change(text: str, intent: Intent) -> bool:
     """Return True when the number may be all it is about. "My address and number are wrong" is about the address."""
     if INTENT_ACTIONS[intent] is ActionType.ADDRESS_UPDATE:
@@ -364,10 +435,20 @@ def _script_language(text: str) -> Language | None:
     return Language.HI if re.search(r"[\u0900-\u097f]", text) else None
 
 
+def _is_hinglish(text: str) -> bool:
+    """Return True for Hindi in Roman letters, which the LLM often takes for English."""
+    return bool(_HINDI_WORD_RE.search(text)) or len(set(_HINDI_PARTICLE_RE.findall(text.lower()))) >= 2
+
+
+def _text_language(text: str) -> Language | None:
+    """Return the language that the script or the words show, or None when it could be English."""
+    return _script_language(text) or (Language.HINGLISH if _is_hinglish(text) else None)
+
+
 def _resolve_language(text: str, detected: Language, previous: Language | None) -> Language:
-    """Let the script decide; keep the previous language for replies such as '25' or an emoji."""
-    if script := _script_language(text):
-        return script
+    """Let the script and clear Hindi words decide; keep the previous language for '25' or an emoji."""
+    if shown := _text_language(text):
+        return shown
     if previous and not re.search(r"[A-Za-z]", text):
         return previous
     return Language.HINGLISH if detected is Language.HI else detected
@@ -412,7 +493,7 @@ def _clean_entities(
 
 
 def _reply_language(state: AgentState) -> Language:
-    language = state.get("language") or _script_language(_customer_text(state)) or Language.EN
+    language = state.get("language") or _text_language(_customer_text(state)) or Language.EN
     supported = state["brand_config"].languages
     return language if not supported or language in supported else supported[0]
 
@@ -488,7 +569,9 @@ async def load_state(state: AgentState, load: LoadFn | None = None) -> AgentStat
 
 def _opt_out_update(state: AgentState) -> AgentState:
     """Record the opt-out, with one last message to confirm it."""
-    language = _chosen_language(state) or _reply_language(state)
+    language = _chosen_language(state) or _reply_language(
+        {**state, "language": _text_language(_customer_text(state)) or state.get("language")}
+    )
     confirmation: AgentMessage = {"role": "assistant", "content": OPT_OUT_REPLIES[language]}
     return {
         "messages": [*state["messages"], confirmation],
@@ -555,7 +638,7 @@ def _plain_answer_update(state: AgentState, text: str) -> AgentState | None:
     answer, done = _plain_answer(text), state.get("outcome")
     booked = bool(done and done.success and done.action in BRAND_GATED_ACTIONS)
     update: AgentState = {
-        "language": _chosen_language(state) or _script_language(text) or state.get("language"),
+        "language": _chosen_language(state) or _text_language(text) or state.get("language"),
         "outcome": None,
         "status": "in_progress",
     }
@@ -637,13 +720,18 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
         intent = Intent.DISCOUNT_REQUEST
     elif (unclear or intent is Intent.REFUSAL) and is_abusive(text):
         intent = Intent.ABUSE
+    elif (
+        (unclear or intent is Intent.RESCHEDULE) and not found and _asks_to_pay_online(text)
+        and not (done and done.success and done.action is ActionType.PREPAID)
+    ):
+        intent = Intent.PREPAID  # the LLM does not always see it, and a "yes" would then change nothing
     elif rejected and (unclear or intent in (Intent.REFUSAL, Intent.NOT_ORDERED)):
         intent = rejected  # the return is dropped at once, never asked again
     elif not returning and intent in (Intent.REFUSAL, Intent.NOT_ORDERED) and _asks_for_delivery(text, found):
         intent = Intent.RESCHEDULE  # a return cannot be undone, so a wrong label must not start one
     elif (
         len(history) == 1 and asks_what_happened(history[0]["content"]) and not found.get("address_line1")
-        and (intent is Intent.OTHER or intent is Intent.STATUS_ENQUIRY and "?" not in text)
+        and unclear and not _ASKING_RE.search(text)
     ):
         intent = Intent.RESCHEDULE  # "I was in a meeting": they explained the missed call, so ask when to come
     elif closing:
@@ -717,6 +805,12 @@ def policy_check(state: AgentState) -> AgentState:
         if entities.pincode:  # filled in only now, because a later pincode can change the city
             entities = entities.model_copy(update={"city": city})
     errors = [f"missing_{field}" for field in missing]
+    if action is ActionType.REATTEMPT and slot_has_passed(entities.date, entities.slot, _message_time(state)):
+        errors, missing = ["slot_already_passed", *errors], ["slot", *missing]
+        entities = entities.model_copy(update={"slot": None})
+        if slot_has_passed(entities.date, DeliverySlot.EVENING, _message_time(state)):  # nothing is left today
+            missing = ["date", *missing]
+            entities = entities.model_copy(update={"date": None})
     if action is ActionType.REATTEMPT and entities.date:
         date_errors = validate_reattempt_date(entities.date, _message_time(state)).errors
         if date_errors:
@@ -766,6 +860,7 @@ def _done(state: AgentState, action: ActionType, detail: str) -> AgentState:
         and entities.date
         and entities.slot
         and validate_reattempt_date(entities.date, _message_time(state)).is_valid
+        and not slot_has_passed(entities.date, entities.slot, _message_time(state))
     ):
         # The slot is already known, so only a yes is needed.
         reattempt = ProposedAction(

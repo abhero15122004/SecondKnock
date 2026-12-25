@@ -24,7 +24,7 @@ from app.agent.safety import IST, detect_stop_intent
 from app.agent.schemas import ActionType, BrandConfig, Language, ProposedAction
 from app.agent.state import AgentMessage, AgentState
 from app.core.exceptions import AppError, ResourceNotFoundError
-from app.integrations.tms.client import TMSClient, TMSClientError
+from app.integrations.tms.client import TMSClient, TMSClientError, TMSNotFoundError
 from app.services.agent_runner import make_execute, make_load, make_save
 from app.services.operations import read_tms_fields
 from app.services.opt_outs import is_customer_opted_out, opt_out_key
@@ -175,16 +175,39 @@ async def _lookup_ndr(tms_client: TMSClient, awb: str, api_key: str | None) -> d
     return (still_open or events or [{}])[-1]
 
 
-async def _booked_slot(tms_client: TMSClient, awb: str, api_key: str | None) -> dict[str, str]:
-    """Return {"day", "slot"} of a coming re-attempt in the TMS, or {}."""
+async def _tms_shipment(
+    tms_client: TMSClient, awb: str, api_key: str | None, *, required: bool
+) -> dict[str, Any]:
+    """Return the shipment as the TMS has it, or {} when it is unknown there.
+
+    When the TMS does not answer, the error is raised if `required`, else {} is returned.
+    """
     try:
         body = await asyncio.wait_for(tms_client.get_shipment(awb, api_key=api_key), TMS_LOOKUP_TIMEOUT_SECONDS)
-    except (TMSClientError, TimeoutError):
+    except TMSNotFoundError:
         return {}
-    booked = body.get("next_attempt") if isinstance(body, dict) else None
+    except (TMSClientError, TimeoutError):
+        if required:
+            raise
+        return {}
+    if not isinstance(body, dict):
+        return {}
+    nested = body.get("shipment") or body.get("data")
+    return nested if isinstance(nested, dict) else body
+
+
+def _booked_slot(shipment: dict[str, Any]) -> dict[str, str]:
+    """Return {"day", "slot"} of a coming re-attempt of a TMS shipment, or {}."""
+    booked = shipment.get("next_attempt")
     if not isinstance(booked, dict) or str(booked.get("date")) < datetime.now(IST).date().isoformat():
         return {}
     return {"day": str(booked.get("date")), "slot": str(booked.get("slot"))}
+
+
+def _handled_in_tms(shipment: dict[str, Any]) -> bool:
+    """Return True when the TMS shows a coming re-attempt, a return or a delivery."""
+    status = str(shipment.get("status") or "").upper()
+    return status.startswith(("RTO", "DELIVERED")) or status == "REATTEMPT_SCHEDULED" and bool(_booked_slot(shipment))
 
 
 async def ensure_shipment(
@@ -372,7 +395,7 @@ async def _run_locked(
     pending = await _pending_messages(database, conversation_id)
     # A crash after saving the state can leave messages that were in fact handled.
     saved = await database["agent_states"].find_one({"_id": conversation_id})
-    handled = {m.get("id") for m in saved["state_snapshot"]["messages"]} if saved else set()
+    handled = {m.get("id") for m in saved["state_snapshot"].get("messages", [])} if saved else set()
     await _mark_processed(database, [m for m in pending if m["_id"] in handled], None)
     pending = [m for m in pending if m["_id"] not in handled]
     if not pending:
@@ -400,14 +423,18 @@ async def _run_locked(
         "known_city": shipment.get("city"),
         "known_pincode": str(shipment["pincode"]) if shipment.get("pincode") else None,
         # An opt-out covers every conversation and every shipment of the customer.
-        "opted_out": bool(shipment.get("opted_out")) or await is_customer_opted_out(database, conversation),
+        # A graded chat has only its own, so that one run cannot silence the next.
+        "opted_out": bool(shipment.get("opted_out") and not conversation.get("isolated"))
+        or await is_customer_opted_out(database, conversation),
     }
 
     tracked: list[ActionType] = []
     execute = _tracked_execute(
         database,
         conversation,
-        make_execute(database, tms_client, api_key=api_key, tenant_id=tenant_id),
+        make_execute(
+            database, tms_client, api_key=api_key, tenant_id=tenant_id, ndr_event_id=conversation.get("ndr_event_id")
+        ),
         tracked,
     )
     save = make_save(database, await opt_out_key(database, conversation))
@@ -417,7 +444,9 @@ async def _run_locked(
     await _mark_processed(database, pending, result.get("language"))
     # Copied to the shipment so the operations list can filter on them.
     progress: dict[str, Any] = {"updated_at": _now()}
-    if result["opted_out"]:
+    if result["opted_out"] and conversation.get("isolated"):
+        pass
+    elif result["opted_out"]:
         progress |= {"opted_out": True, "status": "opted_out"}
     elif result["status"] in ("resolved", "escalated"):
         progress["status"] = result["status"]
@@ -583,6 +612,13 @@ def _opening_language(shipment: dict[str, Any], brand: BrandConfig) -> Language:
     return language if not brand.languages or language in brand.languages else brand.languages[0]
 
 
+async def _mute(database: AsyncDatabase, conversation_id: str, awb: str) -> None:
+    """Show an opt-out made elsewhere on the chat and the shipment, so both say why it is silent."""
+    muted = {"$set": {"opted_out": True, "status": "opted_out", "updated_at": _now()}}
+    await database["conversations"].update_one({"conversation_id": conversation_id}, muted)
+    await database["shipments"].update_one({"awb": awb}, muted)
+
+
 async def start_outreach(
     database: AsyncDatabase,
     tms_client: TMSClient,
@@ -597,6 +633,9 @@ async def start_outreach(
     A delivery that is already sorted out gets no question. With `tell_handled`, for someone who
     opened the chat, a message says so, because an empty chat looks broken.
 
+    The TMS is read first, because an opt-out or a booking can be made there without us. If it does
+    not answer, automatic outreach raises, while someone who opened the chat gets the message.
+
     Safe to call again: a chat with any message, or one that may not be contacted, is left alone.
     Call `schedule_outreach_reminder` after True.
     """
@@ -606,11 +645,9 @@ async def start_outreach(
         conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
         if created:
             await _record(database, conversation, TimelineStage.NDR_RECEIVED, source="chat")
-        if shipment.get("opted_out") or await is_customer_opted_out(database, conversation):
-            # Stored here too, so the chat and the dashboard show why it is silent.
-            muted = {"$set": {"opted_out": True, "status": "opted_out", "updated_at": _now()}}
-            await database["conversations"].update_one({"conversation_id": conversation_id}, muted)
-            await database["shipments"].update_one({"awb": awb}, muted)
+        isolated = bool(conversation.get("isolated"))  # its caller has just read the TMS
+        if shipment.get("opted_out") and not isolated or await is_customer_opted_out(database, conversation):
+            await _mute(database, conversation_id, awb)
             return False
         handled = shipment.get("status") == "resolved"
         if shipment.get("status") == "delivered" or handled and not tell_handled:
@@ -618,15 +655,31 @@ async def start_outreach(
         blocked = block_reason(conversation)
         if blocked and not (handled and blocked == "resolved"):
             return False
-        # Read last, because the shipment lookup can take a few seconds.
         if await database["messages"].find_one({"conversation_id": conversation_id}):
+            return False
+        in_tms: dict[str, Any] = {}
+        if not isolated:
+            in_tms = await _tms_shipment(tms_client, awb, api_key, required=not tell_handled)
+        if in_tms.get("opted_out") is True:
+            await _mute(database, conversation_id, awb)
+            return False
+        if not handled and _handled_in_tms(in_tms):
+            handled = True
+            await database["shipments"].update_one({"awb": awb}, {"$set": {"status": "resolved", "updated_at": _now()}})
+            if not tell_handled:
+                return False
+        # Again, because the TMS can take a few seconds.
+        conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
+        if block_reason(conversation) and not handled or await database["messages"].find_one(
+            {"conversation_id": conversation_id}
+        ):
             return False
 
         brand = await load_brand_config(database, shipment.get("brand_id"))
         language = _opening_language(shipment, brand)
         brand_name = shipment.get("brand_name") or brand.name
         content = build_handled_message(
-            language, brand=brand_name, awb=awb, **await _booked_slot(tms_client, awb, api_key)
+            language, brand=brand_name, awb=awb, **_booked_slot(in_tms)
         ) if handled else build_opening_message(
             language,
             brand=brand_name,

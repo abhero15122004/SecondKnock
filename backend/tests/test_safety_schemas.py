@@ -372,3 +372,15 @@ def test_offers_and_abuse_are_recognised() -> None:
     assert is_abusive("You people are useless idiots") and is_abusive("तुम लोग बेकार हो")
     for text in ("I don't want it, return it", "this product is useless", "kal kam se kam 5 baje aana"):
         assert not is_offer_request(text) and not is_abusive(text)
+
+
+@pytest.mark.parametrize(("text", "stop"), [
+    ("STOP ALL", True), ("StopAll", True), ("quit", True), ("don't send messages", True),
+    ("Please don't send me any more messages", True), ("do not disturb", True), ("Please do not disturb me", True),
+    ("disturb mat karo", True),
+    ("don't send it today", False), ("do not disturb me between 2 and 4", False),
+    ("Do not disturb, just leave the parcel at the door", False), ("I quit my job, deliver at home", False),
+    ("stop all this delay and deliver", False),
+])
+def test_more_stop_phrases(text, stop) -> None:
+    assert detect_stop_intent(text) is stop

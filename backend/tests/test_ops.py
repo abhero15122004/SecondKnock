@@ -15,8 +15,8 @@ from app.core.config import Settings, get_settings
 from app.database.mongodb import mongo_manager
 from app.integrations.tms.client import TMSClient, TMSTimeoutError
 from app.main import app
-from app.services.chat import accept_customer_message, turn_status
-from app.services.operations import sync_ndr_events
+from app.services.chat import accept_customer_message, get_history, turn_status
+from app.services.operations import save_event, sync_ndr_events
 from tests.test_agent_runner import Chat
 
 T0 = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
@@ -709,3 +709,81 @@ async def test_needs_human_lists_a_booked_chat_with_a_new_phone_number(api, db) 
     ]
     page = (await api.get("/api/shipments", params={"needs_human": True})).json()
     assert [(item["awb"], item["needs_human"]) for item in page["items"]] == [("BOOKED", True)]
+
+
+def _failed(ndr_id: str, **extra) -> dict:
+    return {"ndr_id": ndr_id, "awb": "N1", "brand": "Acme", "reason_code": "CUSTOMER_UNAVAILABLE", **extra}
+
+
+async def _seed_chat(db, **extra) -> None:
+    now = datetime.now(timezone.utc) - timedelta(hours=1)
+    db["conversations"].docs.append({"conversation_id": "conv-N1", "awb": "N1", "status": "resolved", "created_at": now, **extra})
+    db["messages"].docs.append({"_id": "m1", "conversation_id": "conv-N1", "awb": "N1", "role": "customer", "content": "yes", "created_at": now})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["resolved", "in_progress"])
+async def test_second_failure_gets_an_empty_chat(db, status) -> None:
+    await save_event(db, _failed("E1"))
+    db["shipments"].docs[0]["status"] = status
+    await _seed_chat(db, status="resolved" if status == "resolved" else "open", contact_change=True)
+    for _ in range(2):  # saving it again changes nothing
+        await save_event(db, _failed("E2"))
+    old, new = db["conversations"].docs
+    assert old["status"] == ("resolved" if status == "resolved" else "closed")
+    assert new["status"] == "open" and new["ndr_event_id"] == "E2" and new["needs_human"]
+    assert db["shipments"].docs[0]["status"] == "pending"
+    assert (await get_history(db, "N1"))["messages"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat", [
+    {"status": "opted_out", "opted_out": True}, {"status": "escalated", "human_takeover": True},
+    {"status": "open", "turn_status": "processing"},
+])
+async def test_second_failure_leaves_stopped_and_busy_chats_alone(db, chat) -> None:
+    await save_event(db, _failed("E1"))
+    await _seed_chat(db, **chat)
+    await save_event(db, _failed("E2"))
+    assert len(db["conversations"].docs) == 1
+
+
+@pytest.mark.asyncio
+async def test_first_sync_of_a_chat_that_already_started_keeps_it(db) -> None:
+    await _seed_chat(db, status="open")
+    await save_event(db, _failed("E1"))
+    assert len(db["conversations"].docs) == 1
+
+
+@pytest.mark.asyncio
+async def test_ndr_closed_in_the_tms_resolves_a_waiting_shipment(db) -> None:
+    await save_event(db, _failed("E1"))
+    await save_event(db, _failed("E1"), closed=True)
+    assert db["shipments"].docs[0]["status"] == "resolved"
+    await save_event(db, _failed("E2"))
+    await save_event(db, _failed("E1"), closed=True)  # the older one stays in the closed list
+    assert db["shipments"].docs[0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_list_with_chats_puts_the_latest_first(api, db) -> None:
+    now = datetime.now(timezone.utc)
+    for days, awb in enumerate(("C1", "C2", "C3", "C4")):
+        db["shipments"].docs.append(shipment(awb, days=days))
+    for hours, awb in ((1, "C1"), (3, "C4"), (2, "C2")):
+        db["conversations"].docs.append({"conversation_id": awb, "awb": awb, "created_at": now, "updated_at": now - timedelta(hours=hours)})
+    page = (await api.get("/api/shipments?has_chat=true&limit=2")).json()
+    assert [item["awb"] for item in page["items"]] == ["C1", "C2"] and page["total"] == 3
+    page = (await api.get("/api/shipments?has_chat=true&limit=2&skip=2")).json()
+    assert [item["awb"] for item in page["items"]] == ["C4"]
+
+
+@pytest.mark.asyncio
+async def test_same_slot_after_a_second_failure_reaches_the_tms() -> None:
+    chat = Chat()
+    await chat.confirm(intent="reschedule", day_offset=1, slot="evening")
+    assert len(chat.db["tms_operations"].docs) == 1
+    chat.db["conversations"].docs[0]["ndr_event_id"] = "E2"
+    await chat.confirm(intent="reschedule", day_offset=1, slot="evening")
+    assert [op["status"] for op in chat.db["tms_operations"].docs] == ["SUCCEEDED"] * 2
+    assert chat.tms.schedule_reattempt.await_count == 2

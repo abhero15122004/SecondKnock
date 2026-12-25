@@ -27,7 +27,10 @@ def make_execute(
     *,
     api_key: str | None = None,
     tenant_id: str | None = None,
+    ndr_event_id: str | None = None,
 ) -> ExecuteFn:
+    """`ndr_event_id` is set only for the chat about a delivery that failed again."""
+
     async def execute(awb: str, conversation_id: str, proposed: ProposedAction) -> ResolutionResult:
         async def attempt() -> ResolutionResult:
             return await execute_tms_resolution(
@@ -39,6 +42,7 @@ def make_execute(
                 conversation_id=conversation_id,
                 tenant_id=tenant_id,
                 api_key=api_key,
+                ndr_event_id=ndr_event_id,
             )
 
         result = await attempt()

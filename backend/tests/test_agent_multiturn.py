@@ -587,3 +587,118 @@ async def test_booking_notes_the_other_number_without_showing_it(text: str, lang
 async def test_plain_booking_has_no_contact_note() -> None:
     asked = await Conversation().say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
     assert not asked["contact_change"] and "contact number" not in asked["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "ok let me check", "yes let me ask my wife first", "ok I will tell you later", "ok maybe", "sure, later",
+    "ok who is this", "haan dekhta hoon", "haan sochta hoon", "ठीक है बाद में बताता हूँ", "சரி, பிறகு சொல்கிறேன்",
+])
+async def test_undecided_yes_books_nothing(text) -> None:
+    chat = Conversation()
+    await chat.say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    held = await chat.say(text)
+    assert chat.writes == [] and held["awaiting_confirmation"]
+    await chat.say("yes")
+    assert [w.action for w in chat.writes] == [ActionType.REATTEMPT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "yes please deliver tomorrow", "ok book it", "yes, tomorrow evening works", "ok thanks", "sure, noted", "haan bhej do",
+    "haan bhai kal shaam ko aa jao", "yes I will be at home", "हाँ, कल शाम को भेज दीजिए", "ஆம், நாளை மாலை வாருங்கள்",
+    "yes, my phone number is different now",
+])
+async def test_clear_yes_with_more_words_books(text) -> None:
+    chat = Conversation()
+    await chat.say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    await chat.say(text)
+    assert [w.action for w in chat.writes] == [ActionType.REATTEMPT]
+
+
+@pytest.mark.asyncio
+async def test_undecided_yes_returns_nothing() -> None:
+    chat = Conversation()
+    await chat.say("I don't want it", intent="refusal")
+    await chat.say("ok I will think about the return")
+    assert chat.writes == []
+    await chat.say("yes, return it", intent="refusal")
+    assert [w.action for w in chat.writes] == [ActionType.RTO]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("hour", "slot", "missing"), [
+    (11, "morning", []), (12, "morning", ["slot"]), (16, "afternoon", []), (17, "afternoon", ["slot"]),
+    (20, "evening", []), (21, "evening", ["date", "slot"]),
+])
+async def test_a_slot_of_today_that_is_over_is_not_offered(hour, slot, missing) -> None:
+    chat = Conversation()
+    result = await chat.say(
+        f"today {slot}", intent="reschedule", at=f"2026-12-22T{hour}:00:00+05:30", day_offset=0, slot=slot
+    )
+    assert result["missing_fields"] == missing and result["awaiting_confirmation"] is (not missing)
+
+
+@pytest.mark.asyncio
+async def test_a_late_yes_does_not_book_a_slot_that_is_over() -> None:
+    chat = Conversation()
+    await chat.say("today morning", intent="reschedule", at="2026-12-22T11:00:00+05:30", day_offset=0, slot="morning")
+    await chat.say("yes", at="2026-12-22T15:00:00+05:30")
+    assert chat.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["other", "status_enquiry", "reschedule", "prepaid"])
+@pytest.mark.parametrize("text", [
+    "नकद नहीं था। क्या मैं ऑनलाइन भुगतान कर सकता हूँ?", "No cash. Can I pay online?", "PAY ONLINE", "ONLINE PAYMENT",
+    "ऑनलाइन पेमेंट", "ஆன்லைன் பேமெண்ட்", "cash nahi hai, online payment karna hai", "Can I pay by UPI?",
+])
+async def test_online_payment_is_seen_whatever_the_llm_calls_it(text, label) -> None:
+    chat = Conversation()
+    assert (await chat.say(text, intent=label))["pending_action"].action is ActionType.PREPAID
+    await chat.say("हाँ, सही है")
+    assert [w.action for w in chat.writes] == [ActionType.PREPAID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "I can't pay online", "online payment nahi karna", "I already paid online", "ऑनलाइन पेमेंट नहीं करना", "I will pay cash",
+])
+async def test_no_wish_to_pay_online_changes_nothing(text) -> None:
+    assert (await Conversation().say(text))["pending_action"] is None
+
+
+@pytest.mark.asyncio
+async def test_day_and_slot_with_online_payment_still_book_the_slot() -> None:
+    result = await Conversation().say(
+        "I will pay online, come tomorrow evening", intent="reschedule", day_offset=1, slot="evening"
+    )
+    assert result["pending_action"].action is ActionType.REATTEMPT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "Maine order hi nahi kiya. Cancel karo", "Aaj match kaun jeeta?", "Discount do toh le lunga",
+    "Sorry phone band tha. kal dopahar ko bhej do", "Flat 302, Reliance Fresh ke paas, bhaiya", "Haan sahi hai",
+    "Tum log bekaar ho", "Rehne do, no more help",
+])
+async def test_hinglish_is_answered_in_hinglish_when_the_llm_says_english(text) -> None:
+    assert (await Conversation().say(text, language="en"))["language"] is Language.HINGLISH
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", [
+    "hi, please do deliver tomorrow", "The main gate is next to the band stand", "Leave it on the door mat",
+    "Near Chai ki Tapri, MG Road", "Ram Kumar, 12 Gandhi Nagar, Pune 411001", "Yes, that is correct",
+])
+async def test_english_stays_english(text) -> None:
+    assert (await Conversation().say(text, language="en"))["language"] is Language.EN
+
+
+@pytest.mark.asyncio
+async def test_language_of_script_menu_and_stop() -> None:
+    assert (await Conversation().say("मुझे कल चाहिए", language="en"))["language"] is Language.HI
+    chat = Conversation()
+    await chat.say("Hello there", language="en")
+    stopped = await chat.say("mujhe message mat karo")
+    assert stopped["messages"][-1]["content"] == OPT_OUT_REPLIES[Language.HINGLISH]

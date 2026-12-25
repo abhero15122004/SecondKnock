@@ -313,3 +313,24 @@ async def test_switching_back_works_with_equal_timestamps() -> None:
             doc["created_at"] = doc["completed_at"] = run.operations.docs[0]["created_at"]
         assert (await run.run(payload=payload)).cached
     assert len(set(run.tms.keys)) == 4
+
+
+@pytest.mark.asyncio
+async def test_lost_prepaid_answer_is_confirmed_by_the_pending_payment() -> None:
+    shipment = {"payment_mode": "PREPAID_PENDING", "status": "NDR", "timeline": [{"event": "PAYMENT_LINK_SENT"}]}
+    run = Harness(FakeTMS(switch_to_prepaid=[TMSTimeoutError("lost")], get_shipment=[shipment]))
+    assert not (await run.run(ActionType.PREPAID, {})).confirmed
+    assert (await run.run(ActionType.PREPAID, {})).confirmed
+    assert run.tms.calls == ["switch_to_prepaid", "get_shipment"]
+
+
+@pytest.mark.asyncio
+async def test_same_slot_is_booked_again_after_another_failure() -> None:
+    run = Harness(FakeTMS())
+    await run.run()
+    for _ in range(2):
+        again = await execute_tms_resolution(
+            {"tms_operations": run.operations}, run.tms, "A1", ActionType.REATTEMPT, REATTEMPT, ndr_event_id="N2"
+        )
+        assert again.confirmed
+    assert run.tms.calls == ["schedule_reattempt"] * 2 and len(set(run.tms.keys)) == 2

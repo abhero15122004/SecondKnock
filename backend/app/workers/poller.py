@@ -22,6 +22,7 @@ logger = logging.getLogger(__name__)
 POLL_TASK = "ndr.poll_and_outreach"
 PAGES_PER_RUN = 10  # leaves most of the TMS rate limit to live chats; the next run continues
 OUTREACH_PER_RUN = 25
+MAX_TMS_FAILURES = 3  # then the TMS is taken to be down, and the rest waits for the next run
 _CURSOR = {"_id": "ndr_poll"}
 
 
@@ -60,13 +61,21 @@ async def run_poll_and_outreach(
     now = now or datetime.now(timezone.utc)
     if next_contact_time(now) == now:
         events = database["ndr_events"]
-        waiting = events.find({"outreach_status": "pending"}).sort([("created_at", ASCENDING)])
+        waiting = events.find({"outreach_status": "pending"}).sort([("outreach_tries", ASCENDING), ("created_at", ASCENDING)])
         for event in await waiting.limit(OUTREACH_PER_RUN).to_list(length=OUTREACH_PER_RUN):
             awb = event["awb"]
             try:
                 status = "sent" if await start_outreach(database, tms_client, awb) else "skipped"
             except PyMongoError:
                 raise  # still pending, so the next run tries again
+            except (TMSClientError, TimeoutError) as exc:
+                # Without the TMS we cannot tell whether they opted out, so nothing is sent yet.
+                logger.warning("outreach postponed: %s", type(exc).__name__)
+                await events.update_one({"ndr_event_id": event["ndr_event_id"]}, {"$inc": {"outreach_tries": 1}})
+                counts["postponed"] += 1
+                if counts["postponed"] >= MAX_TMS_FAILURES:
+                    break
+                continue
             except Exception as exc:
                 logger.error("outreach failed: %s", type(exc).__name__)
                 status = "failed"
@@ -77,7 +86,7 @@ async def run_poll_and_outreach(
                 {"$set": {"outreach_status": status, "updated_at": datetime.now(timezone.utc)}},
             )
             counts[status] += 1
-    return {**synced, "outreach": {name: counts[name] for name in ("sent", "skipped", "failed")}}
+    return {**synced, "outreach": {name: counts[name] for name in ("sent", "skipped", "failed", "postponed")}}
 
 
 async def poll_forever(database: AsyncDatabase, tms_client: TMSClient, interval_seconds: float) -> None:

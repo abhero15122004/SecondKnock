@@ -18,7 +18,7 @@ from app.agent.safety import IST, guard_outbound_reply
 from app.core.config import get_settings
 from app.core.exceptions import AppError
 from app.database.models.conversation import ReminderDocument
-from app.integrations.tms.client import TMSClient, TMSNotFoundError, TMSServerError
+from app.integrations.tms.client import TMSClient, TMSNotFoundError, TMSServerError, TMSTimeoutError
 from app.services import chat
 from app.services.operations import save_event
 from app.services.opt_outs import customer_key, record_opt_out
@@ -639,7 +639,7 @@ def poll(monkeypatch):
 @pytest.mark.asyncio
 async def test_new_ndr_is_contacted_once(poll) -> None:
     first = await poll.run()
-    assert first["created"] == 1 and first["outreach"] == {"sent": 1, "skipped": 0, "failed": 0}
+    assert first["created"] == 1 and first["outreach"] == {"sent": 1, "skipped": 0, "failed": 0, "postponed": 0}
     assert (await poll.run())["outreach"]["sent"] == 0
     poll.pages[0].append(_event("B1", "9123456789"))
     assert (await poll.run())["outreach"]["sent"] == 1
@@ -652,7 +652,7 @@ async def test_poller_leaves_known_shipments_and_opted_out_customers_alone(poll)
     await save_event(poll.db, _event("OLD", "9000000001"))  # imported by hand earlier
     await record_opt_out(poll.db, customer_key(PHONE), "X")
     poll.pages[0].append(_event("OLD", "9000000001"))
-    assert (await poll.run())["outreach"] == {"sent": 0, "skipped": 1, "failed": 0}
+    assert (await poll.run())["outreach"] == {"sent": 0, "skipped": 1, "failed": 0, "postponed": 0}
     assert poll.contacted() == []
 
 
@@ -692,7 +692,7 @@ async def test_one_failed_outreach_does_not_stop_the_others(poll, monkeypatch) -
 
     monkeypatch.setattr(poller, "start_outreach", flaky)
     poll.pages[0].append(_event("B1", "9123456789"))
-    assert (await poll.run())["outreach"] == {"sent": 1, "skipped": 0, "failed": 1}
+    assert (await poll.run())["outreach"] == {"sent": 1, "skipped": 0, "failed": 1, "postponed": 0}
 
 
 @pytest.mark.asyncio
@@ -731,3 +731,14 @@ async def test_api_polls_only_when_enabled_and_configured(monkeypatch, enabled, 
         async with main.lifespan(main.app):
             await asyncio.sleep(0.05)
             assert started.is_set() is runs
+
+
+@pytest.mark.asyncio
+async def test_nobody_is_contacted_while_the_tms_cannot_say_if_they_opted_out(poll, monkeypatch) -> None:
+    send = AsyncMock(side_effect=TMSTimeoutError("slow"))
+    monkeypatch.setattr(poller, "start_outreach", send)
+    poll.pages[0] += [_event(f"B{n}", f"912345678{n}") for n in range(5)]
+    assert (await poll.run())["outreach"] == {"sent": 0, "skipped": 0, "failed": 0, "postponed": poller.MAX_TMS_FAILURES}
+    send.side_effect = None
+    send.return_value = True
+    assert (await poll.run())["outreach"]["sent"] == 6  # nobody was lost

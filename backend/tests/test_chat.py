@@ -576,3 +576,58 @@ async def test_cleared_chat_starts_fresh_but_keeps_a_stop(api, unseen) -> None:
     saved = unseen.db["agent_states"].docs[0]["state_snapshot"]
     assert [m["content"] for m in saved["messages"]] == [message["content"]] and "status" not in saved
     assert await _start(api, "A2") == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opened", [True, False])
+async def test_customer_who_opted_out_in_the_tms_is_not_contacted(unseen, opened) -> None:
+    unseen.db["shipments"].docs.append({"awb": "A1", "status": "pending", "opted_out": False})
+    unseen.tms.get_shipment.return_value = {"awb": "A1", "status": "NDR", "opted_out": True}
+    assert not await service.start_outreach(unseen.db, unseen.tms, "A1", tell_handled=opened)
+    assert unseen.db["messages"].docs == [] and unseen.db["shipments"].docs[0]["opted_out"]
+    assert (await get_history(unseen.db, "A1"))["turn_status"] == "opted_out"
+
+
+@pytest.mark.asyncio
+async def test_outreach_waits_for_the_tms_but_an_opened_chat_does_not(unseen) -> None:
+    unseen.db["shipments"].docs.append({"awb": "A1", "status": "pending"})
+    unseen.tms.get_shipment.side_effect = TMSTimeoutError("slow")
+    with pytest.raises(TMSTimeoutError):
+        await service.start_outreach(unseen.db, unseen.tms, "A1")
+    assert unseen.db["messages"].docs == []
+    assert await service.start_outreach(unseen.db, unseen.tms, "A1", tell_handled=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "day", "handled"), [
+    ("REATTEMPT_SCHEDULED", 1, True), ("REATTEMPT_SCHEDULED", -1, False), ("RTO_CONFIRMED", None, True),
+    ("NDR", None, False), ("NDR", 1, False),  # it failed again, whatever was booked before
+])
+async def test_opening_follows_the_tms_not_an_old_local_status(unseen, status, day, handled) -> None:
+    unseen.db["shipments"].docs.append({"awb": "A1", "status": "pending"})
+    attempt = day and {"date": (datetime.now(timezone.utc) + timedelta(days=day)).date().isoformat(), "slot": "evening"}
+    unseen.tms.get_shipment.return_value = {"awb": "A1", "status": status, "next_attempt": attempt}
+    assert await service.start_outreach(unseen.db, unseen.tms, "A1", tell_handled=True) is not handled
+    [message] = (await get_history(unseen.db, "A1"))["messages"]
+    assert ("When should we" in message["content"]) is not handled
+    assert unseen.db["shipments"].docs[0]["status"] == ("resolved" if handled else "pending")
+
+
+@pytest.mark.asyncio
+async def test_message_to_a_cleared_chat_is_answered(unseen) -> None:
+    unseen.db["agent_states"].docs.append({"_id": "conv-A1", "state_snapshot": {"messages": [], "status": "resolved"}})
+    await accept_customer_message(unseen.db, "A1", "tomorrow evening")
+    result = await run_agent_turn(unseen.db, unseen.tms, "A1", llm=lambda messages, schema: RESCHEDULE if schema else "Ok.", remind=False)
+    assert result["messages"][-1]["role"] == "assistant"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["other", "status_enquiry"])
+@pytest.mark.parametrize("text", [
+    "What is the cricket score today?", "Aaj match kaun jeeta?", "Ek accha phone batao", "Can you recommend a good phone?",
+    "आज मैच कौन जीता?", "இன்று மேட்ச் யார் ஜெயித்தார்?", "aaj match kaun jeeta",
+])
+async def test_off_topic_question_after_a_missed_call_is_no_explanation(chat, text, label) -> None:
+    await _open_unreachable(chat)
+    result = await chat.say(text, intent=label)
+    assert result["outcome"].action is ActionType.REDIRECT and result["missing_fields"] == []
