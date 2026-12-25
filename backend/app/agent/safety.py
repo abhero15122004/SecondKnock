@@ -191,11 +191,47 @@ _PRICE_REQUEST_RE = re.compile(
     r"|\b(?:reduce|lower)\b[^.!?\n]{0,15}\b(?:price|rate|amount|cost)\b"
     r"|(?:दाम|कीमत|रेट)[^।!?\n]{0,15}कम|விலை\S*\s*குறை"
 )
-# Insults aimed at us. "Useless product" is a complaint, so such words need a person next to them.
+# Insults and profanity, matched on `_normalize`d text. Words with a harmless meaning need more context:
+# "kutta" (a dog at the gate), "saala" (brother-in-law), "useless product" (a complaint). Place names such as
+# Bhosari and Shitala Mata must never match, because customers send addresses here.
+_ABUSE_ENGLISH = (
+    r"\b(?:idiot+s?|idiotic|stupid+|morons?|imbeciles?|dumb\s?ass(?:es)?|jack\s?ass(?:es)?|(?:ass|arse)\s?holes?|bastards?"
+    r"|bloody|(?:mother\s?)?f+u+c+k+\w*|f+u+k+(?:ing|er|ers|off)?|(?:mother\s?)?fck\w*|f[*@#]+c?k\w*|wtf|stfu|(?:bull)?sh[i*!]+t+(?:y|s|e|head\w*)?|b[i*!]+tch\w*"
+    r"|dick\s?heads?|scumbags?|retards?|whores?)(?!\w)"
+    r"|\b(?:get lost|go to hell|piss off|screw you|shut up)\b"
+    r"|\byou(?: people| guys| all| lot)?(?: are|'re) (?:all )?(?:so |such |just |really |the |a |an )*"
+    r"(?:useless|pathetic|worst|disgusting|dumb|losers?|cheats?|cheaters?|frauds?|thieves|scammers?)\b"
+)
+_ABUSE_HINGLISH = (
+    r"\b(?:m[aeo]+dh?ar\s?ch?[ou]+d\w*|(?:b[eha]+n+|behan|bahan|bahen|behen)\s?ch?[ou]+d\w*|chu+ti?y[aeo]\w*|bh[ou]+sa?d[aiek]\w*"
+    r"|bhosa?ri\s?k[ei]|bsdk|bkl|ga+ndu+|haram(?:i|\s?khor|\s?za+d|\s?ja+d)\w*|kam(?:i|ee)n(?:a|e|ey|o)|bew[ae]*k[ou]+f\w*|bev[ae]*k[ou]+f\w*"
+    r"|na+la+yak\w*|nikamm[aeio]\w*|besha?ram\w*|la[uvw]+d[ae]|jha+nt\w*|mc\s?/?\s?bc|bc\s?/?\s?mc)\b"
+    r"|\bullu\s?(?:ka|ke)\s?pat+h?[aeo]\b|\bteri\s+(?:ma+|be+he?n|bahan|bahen)\s+(?:ki|ko|ka)\b"
+    r"|\b(?:suar|suwar|kutt?e|randi)\s+(?:ke|ki|ka)\s+(?:bach+[aeio]|aulad|pil+[aeio])\b"
+    r"|\b(?:kutt?[eo]|gadh[eo]|ga+dh[eo]|pagal|bekaa*r)\s+(?:ho|hai tu|hain? tum)\b(?!\s+(?:gay|ga[iy]|raha|rahi|jao))"
+    r"|\b(?:abe|tum|tu|tumlog)\s+(?:sa+l[eo]|kutt?[eo]|gadh[eo])\b|^\W*sa{2,}l[eo]\b|\bsa{2,}l[eo]\s+(?:kutt?[eo]|chor|log)\b"
+    r"|\b(?:tum|aap) (?:sab |log )+(?:bekaa*r|ghatiya|chor|pagal)\b"
+)
+_ABUSE_HINDI = (
+    r"(?<![\u0900-\u097f])(?:मादर\s?चोद|(?:बहन|बहिन|भेन|भैन)\s?चोद|च[ूु]तिय|भोसड|भोसरी\s?के|हरामी|हराम\s?खोर|हराम\s?[जज़]+़?ाद|कमीन[ेाोी]|गा[ंँ]डू"
+    r"|बेवक[ूु]फ|मूर्ख|नालायक|निकम्म|बेशर्म|उल्लू\s+(?:के|का)\s+पट्ठ|तेरी\s+(?:मा[ँं]?|बहन)\s+(?:की|को|का)(?![\u0900-\u097f])"
+    r"|(?:सूअर|सुअर|कुत्ते|रंडी)\s+(?:के|की|का)\s+(?:बच्च|औलाद|पिल्ल)|(?:कुत्ते|कुत्तों|गधे|गधों)\s+(?:हो|कमीन)(?![\u0900-\u097f])"
+    r"|(?:तुम|आप)\s+(?:सब\s+|लोग\s+)+(?:बेकार|घटिया|चोर|पागल)|पागल\s+हो(?![\u0900-\u097f])(?!\s+(?:गय|गई|रह|जा))"
+    r"|(?:अबे|तुम|तू)\s+साल[ेो]|साल[ेो]\s+(?:कुत्त|कमीन|चोर|हराम))|^\W*साल[ेो](?![\u0900-\u097f])"
+)
+_ABUSE_TAMIL = (
+    r"(?<![\u0b80-\u0bff])(?:முட்டா[ள்ப]+|மடைய[னா]|அறிவு?\s?(?:கெட்ட|இல்லாத)|அறிவில்லாத|பயனற்றவர்|தேவ[ிு]?டியா|ஓத்தா|தாயோளி|புண்ட[ைா]"
+    r"|பொறுக்கி|நாயே|நாய்களா|எருமையே|லூசு|சனியனே|பைத்தியக்கார|வெட்கங்?\s?கெட்ட|மயிர[ோ])"
+    r"|\b(?:the+v[iu]?di?ya\w*|pundai?|loosu|mutta+l(?:s|gal)?|naaye|porukki|ommala)\b"
+)
 _ABUSE_RE = re.compile(
-    r"\b(?:idiots?|stupid|morons?|bastards?|bloody|fuck\w*|bullshit|assholes?|bewak[ou]+f|chutiy\w*|harami\w*)\b"
-    r"|\bget lost\b|\bgo to hell\b|\byou(?: people| guys| all)? are useless\b"
-    r"|\bpagal ho\b|\b(?:tum|aap) log beka+r\b|(?:तुम|आप) लोग बेकार|बेवक[ूु]फ|मूर्ख|முட்டாள்|பயனற்றவர்"
+    unicodedata.normalize("NFKC", "|".join((_ABUSE_ENGLISH, _ABUSE_HINGLISH, _ABUSE_HINDI, _ABUSE_TAMIL)))
+)
+# Said about themselves, their family or a thing: "my stupid brother", "I'm an idiot", "stupid mistake".
+_NOT_AT_US_RE = re.compile(
+    r"\b(?:my|i am|i'm|i was|main|mai|mera|meri|mere)\s+(?:(?:a|an|so|such|the|bhi|hi|ek|own)\s+)*"
+    r"(?:idiot\w*|stupid|dumb|bew\w*k[ou]+f\w*|pagal|na+la+yak|besharam|sa+l[aeo])\b(?!\s+(?:courier|delivery|driver|agent|company))"
+    r"|\bstupid (?:of me|me|mistake|question)\b|(?:मैं|मेरा|मेरी|मेरे)\s+(?:भी\s+|ही\s+)?(?:बेवक[ूु]फ|मूर्ख|पागल|नालायक|साल[ेा])"
 )
 
 
@@ -412,9 +448,9 @@ def is_offer_request(text: str) -> bool:
     return bool(_FORBIDDEN_PROMISE_RE.search(text) or _PRICE_REQUEST_RE.search(text))
 
 
-def is_abusive(text: str) -> bool:
-    """Return True for clear insults. The LLM finds the less obvious ones."""
-    return bool(_ABUSE_RE.search(_normalize(text)))
+def detect_abuse_intent(text: str) -> bool:
+    """Return True for insults and profanity aimed at us. The LLM finds the less obvious ones."""
+    return bool(_ABUSE_RE.search(_NOT_AT_US_RE.sub(" ", _normalize(text))))
 
 
 def guard_outbound_reply(text: str) -> tuple[bool, str]:

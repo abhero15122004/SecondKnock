@@ -25,10 +25,10 @@ from app.agent.prompts import (
 )
 from app.agent.safety import (
     IST,
+    detect_abuse_intent,
     detect_stop_intent,
     drop_copied,
     guard_outbound_reply,
-    is_abusive,
     is_offer_request,
     mask_pii,
     mask_pii_with_map,
@@ -424,7 +424,7 @@ def _asks_for_delivery(text: str, found: dict[str, Any]) -> bool:
 def _mentions_contact_change(text: str) -> bool:
     """Return True when they mention another phone number for us to use."""
     return bool(_CONTACT_CHANGE_RE.search(text)) and not (
-        _OTHER_NUMBER_RE.search(text) or is_offer_request(text) or is_abusive(text)
+        _OTHER_NUMBER_RE.search(text) or is_offer_request(text) or detect_abuse_intent(text)
     )
 
 
@@ -642,6 +642,27 @@ def _contact_change_update(state: AgentState, language: Language) -> AgentState:
     }
 
 
+def _abuse_update(state: AgentState, text: str, found: dict[str, Any] | None = None) -> AgentState:
+    """Close politely, or read back a delivery if they also gave its day and slot.
+
+    Either way an action that waits for a yes is dropped, so an abusive message never writes to the TMS.
+    """
+    found = found or {}
+    wants_delivery = (
+        {"date", "slot"} <= found.keys() and not found.keys() & {"address_line1", "pincode"}
+        and _asks_for_delivery(text, found)
+    )
+    return {
+        "intent": Intent.RESCHEDULE if wants_delivery else Intent.ABUSE,
+        "entities": state["entities"].model_copy(update=found if wants_delivery else {}),
+        "language": _chosen_language(state) or _text_language(text) or state.get("language"),
+        "outcome": None,
+        "status": "in_progress",
+        "missing_fields": [],
+        **NOTHING_PENDING,
+    }
+
+
 def _is_handing_over(state: AgentState) -> bool:
     """Return True when this turn passes the chat to a person without trying a TMS write."""
     return state["human_takeover"] and state["status"] == "escalated" and state.get("outcome") is None
@@ -675,7 +696,8 @@ def _plain_answer_update(state: AgentState, text: str) -> AgentState | None:
 async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> AgentState:
     """Extract intent and entities from masked text, then merge into known entities."""
     text, now = _customer_text(state), _message_time(state)
-    if (update := _plain_answer_update(state, text)) is not None:
+    abusive = detect_abuse_intent(text)
+    if not abusive and (update := _plain_answer_update(state, text)) is not None:
         return update
     # The map stays in this function: it is not logged, saved or sent.
     masked, token_map = mask_pii_with_map(text)
@@ -699,6 +721,8 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
     except Exception as exc:  # provider errors, refusals and invalid output all get a safe reply
         # Type only: provider and validation messages can contain customer text.
         logger.warning("llm_extract failed: %s", type(exc).__name__)
+        if abusive:
+            return _abuse_update(state, text)
         return {
             "last_error": f"llm_extract:{type(exc).__name__}",
             "outcome": None,
@@ -712,6 +736,8 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
     found = _clean_entities(entities, text, masked, token_map, now)
     if "address_line1" in found:
         found["address_line1"] = merge_unit(found["address_line1"], state["entities"].address_line1)
+    if abusive:
+        return _abuse_update(state, text, found)
     if awaiting and _YES_RE.match(text):
         # "Yes, please do": the LLM may copy the address from our own message. Keep only what is new.
         for field in ("address_line1", "landmark", "city"):
@@ -732,8 +758,6 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
             intent = Intent.RESCHEDULE  # they also said when to come, so book that
     elif (unclear or intent is Intent.REFUSAL) and is_offer_request(text):
         intent = Intent.DISCOUNT_REQUEST
-    elif (unclear or intent is Intent.REFUSAL) and is_abusive(text):
-        intent = Intent.ABUSE
     elif (
         (unclear or intent is Intent.RESCHEDULE) and not found and _asks_to_pay_online(text)
         and not (done and done.success and done.action is ActionType.PREPAID)

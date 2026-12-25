@@ -7,9 +7,9 @@ from pydantic import ValidationError
 
 from app.agent.safety import (
     SAFE_FALLBACK_REPLY,
+    detect_abuse_intent,
     detect_stop_intent,
     guard_outbound_reply,
-    is_abusive,
     is_offer_request,
     mask_pii,
     mask_pii_with_map,
@@ -369,9 +369,9 @@ def test_guard_blocks_promises_dressed_as_refusals(text: str) -> None:
 def test_offers_and_abuse_are_recognised() -> None:
     for text in ("Give me 20% discount and I will accept", "thoda price kam karo", "छूट दो तो ले लूँगा।"):
         assert is_offer_request(text)
-    assert is_abusive("You people are useless idiots") and is_abusive("तुम लोग बेकार हो")
+    assert detect_abuse_intent("You people are useless idiots") and detect_abuse_intent("तुम लोग बेकार हो")
     for text in ("I don't want it, return it", "this product is useless", "kal kam se kam 5 baje aana"):
-        assert not is_offer_request(text) and not is_abusive(text)
+        assert not is_offer_request(text) and not detect_abuse_intent(text)
 
 
 @pytest.mark.parametrize(("text", "stop"), [
@@ -384,3 +384,34 @@ def test_offers_and_abuse_are_recognised() -> None:
 ])
 def test_more_stop_phrases(text, stop) -> None:
     assert detect_stop_intent(text) is stop
+
+
+@pytest.mark.parametrize("text", [
+    # English
+    "ok fine but you guys are idiots", "what the fuck is this", "f**k off", "This is bullshit", "You are pathetic", "shut up",
+    "haha you're such a moron", "bloody fools", "STUPID courier",
+    # Hinglish, mixed with ordinary words
+    "haan theek hai par tum log bewakoof ho", "bhai parcel kahan hai chutiye", "arre yaar madarchod kab aaoge", "behenchod",
+    "saale kutte", "abe saale parcel la", "tum pagal ho kya", "kaminey log", "haramkhor", "nalayak ho tum", "ullu ke patthe", "bhosri ke", "भोसड़ीके", "shitty service",
+    "teri maa ki", "bsdk", "Bhosdike", "gaandu", "Tum log bekaar ho, dimaag mat khao",
+    # Hindi
+    "अरे भाई तुम लोग बेकार हो", "बेवकूफ हो क्या", "चूतिये", "मादरचोद", "हरामज़ादे", "कमीने लोग", "तुम पागल हो", "साले चोर", "नालायक",
+    # Tamil, in both scripts
+    "சரி சரி, நீங்க முட்டாள்", "முட்டாப் பசங்களா", "அறிவில்லாத ஆளுங்க", "தேவடியா", "நாயே", "பொறுக்கி", "loosu", "dei muttal", "thevdiya",
+])
+def test_abuse_is_detected(text: str) -> None:
+    assert detect_abuse_intent(text) and detect_abuse_intent(text.upper())
+
+
+@pytest.mark.parametrize("text", [
+    "The product is useless", "Worst delivery service", "Where is my parcel?", "I am very angry", "Leave me alone",
+    "There is a dog at the gate", "gate par kutta hai", "gate par kutte hain", "गेट पर कुत्ता है", "நாய் இருக்கு, கவனம்",
+    "Mera saala ghar par hoga", "मेरे साले को दे देना", "Is there a sale?", "my stupid brother refused it, deliver tomorrow",
+    "Sorry, I'm an idiot, I gave the wrong pincode", "stupid mistake, sorry", "main pagal ho gaya wait karke",
+    "Flat 4, MC Road, near BC Hall", "Shitala Mata Mandir ke paas", "Assam House, Chutia Road", "Class 5, Assembly Road",
+    "kal shaam ko bhej do", "Address galat hai", "kaam par tha", "कल शाम को भेज दो", "घर में कोई नहीं था", "நாளை மாலை வரவும்",
+    "மன்னிக்கவும், வீட்டில் இல்லை", "சுன்னி மசூதி அருகில்", "Kamini Apartments, Pune", "Plot 9, Bhosari, Pune 411039",
+    "Bhosri MIDC", "प्लॉट 9, भोसरी, पुणे", "Choti Yamuna Colony", "Gandhi Nagar", "Haram Bagh", "Mutt Road", "Dickson Road", "Lodha Park", "no thanks",
+])
+def test_ordinary_messages_are_not_abuse(text: str) -> None:
+    assert not detect_abuse_intent(text)

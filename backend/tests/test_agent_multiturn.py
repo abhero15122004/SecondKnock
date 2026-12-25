@@ -702,3 +702,110 @@ async def test_language_of_script_menu_and_stop() -> None:
     await chat.say("Hello there", language="en")
     stopped = await chat.say("mujhe message mat karo")
     assert stopped["messages"][-1]["content"] == OPT_OUT_REPLIES[Language.HINGLISH]
+
+
+ABUSIVE = [
+    ("ok whatever, you people are idiots", "en"),
+    ("haan bhai theek hai par tum log chutiye ho", "hinglish"),
+    ("अरे भाई, तुम लोग बेवकूफ हो", "hi"),
+    ("சரி, நீங்க எல்லாம் முட்டாள்", "ta"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["other", "reschedule", "refusal", "address_correction", "prepaid", "not_ordered"])
+@pytest.mark.parametrize(("text", "language"), ABUSIVE)
+async def test_abuse_closes_politely_whatever_the_llm_says(text: str, language: str, label: str) -> None:
+    chat = Conversation()
+    result = await chat.say(text, language, label)
+    assert result["intent"] is Intent.ABUSE and (result["language"] or Language.EN) is Language(language)
+    assert result["outcome"].action is ActionType.CLOSE_POLITELY and result["status"] == "resolved"
+    assert result["pending_action"] is None and result["missing_fields"] == [] and chat.writes == []
+    assert len(result["messages"]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "language"), [*ABUSIVE, ("yes, correct, you idiots", "en"), ("haan bhej do saale kutte", "hinglish")])
+async def test_abuse_drops_the_action_waiting_for_a_yes(text: str, language: str) -> None:
+    chat = Conversation()
+    assert (await chat.say("tomorrow evening", language, "reschedule", day_offset=1, slot="evening"))["awaiting_confirmation"]
+    result = await chat.say(text, language, "reschedule")
+    assert result["outcome"].action is ActionType.CLOSE_POLITELY
+    assert result["pending_action"] is None and not result["awaiting_confirmation"]
+    await chat.say("yes", language)  # a later yes must not bring the dropped booking back
+    assert chat.writes == []
+
+
+@pytest.mark.asyncio
+async def test_stop_wins_over_abuse() -> None:
+    chat = Conversation()
+    result = await chat.say("STOP messaging me you idiots")
+    assert result["opted_out"] and result["messages"][-1]["content"] == OPT_OUT_REPLIES[Language.EN]
+
+
+@pytest.mark.asyncio
+async def test_customer_can_still_book_after_abuse() -> None:
+    chat = Conversation()
+    await chat.say("you idiots", intent="abuse")
+    await chat.say("ok sorry, tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    await chat.say("yes")
+    assert [w.action for w in chat.writes] == [ActionType.REATTEMPT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["abuse", "reschedule", "other", "refusal"])
+@pytest.mark.parametrize(("text", "language"), [
+    ("You idiots, deliver tomorrow evening", "en"),
+    ("saale kutte, kal shaam ko bhej do", "hinglish"),
+    ("बेवकूफ लोग, कल शाम को भेज दो", "hi"),
+    ("முட்டாள்களா, நாளை மாலை கொண்டு வாங்க", "ta"),
+])
+async def test_abuse_with_a_day_and_slot_is_read_back(text: str, language: str, label: str) -> None:
+    chat = Conversation()
+    result = await chat.say(text, language, label, day_offset=1, slot="evening")
+    assert result["awaiting_confirmation"] and result["pending_action"].action is ActionType.REATTEMPT
+    assert "23-12-2026" in result["messages"][-1]["content"] and chat.writes == []
+    await chat.say("yes", language)
+    assert [(w.action, w.entities.date) for w in chat.writes] == [(ActionType.REATTEMPT, "2026-12-23")]
+
+
+@pytest.mark.asyncio
+async def test_abusive_yes_with_the_same_slot_is_read_back_again() -> None:
+    chat = Conversation()
+    await chat.say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    result = await chat.say("yes tomorrow evening you idiots", intent="reschedule", day_offset=1, slot="evening")
+    assert result["awaiting_confirmation"] and chat.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text", "entities"), [
+    ("come tomorrow you idiots", {"day_offset": 1}),
+    ("evening, you idiots", {"slot": "evening"}),
+    ("you idiots, return it, don't come tomorrow evening", {"day_offset": 1, "slot": "evening"}),
+    ("idiots, it is 12 MG Road 411001, tomorrow evening",
+     {"day_offset": 1, "slot": "evening", "address_line1": "[ADDRESS_1]", "pincode": "411001"}),
+])
+async def test_abuse_without_a_clear_delivery_closes(text: str, entities: dict) -> None:
+    chat = Conversation()
+    result = await chat.say(text, intent="reschedule", **entities)
+    assert result["outcome"].action is ActionType.CLOSE_POLITELY and chat.writes == []
+    assert result["entities"].slot is None and result["entities"].date is None
+
+
+@pytest.mark.asyncio
+async def test_abuse_with_a_sunday_asks_for_another_day() -> None:
+    chat = Conversation()
+    result = await chat.say("Sunday evening, idiots", intent="reschedule", at=FRIDAY, day_offset=2, slot="evening")
+    assert result["missing_fields"] == ["date"] and chat.writes == []
+
+
+@pytest.mark.asyncio
+async def test_abuse_closes_when_the_llm_is_down() -> None:
+    chat = Conversation()
+
+    async def broken(messages, schema=None):
+        raise RuntimeError("down")
+
+    chat.graph = compile_agent_graph(broken, chat._load, chat._save, chat._execute)
+    result = await chat.say("You idiots, deliver tomorrow evening")
+    assert result["outcome"].action is ActionType.CLOSE_POLITELY and chat.writes == []
