@@ -2,8 +2,6 @@
 
 An AI agent that contacts customers after a failed delivery (NDR), in English, Hindi, Hinglish or Tamil. It agrees a new slot, corrects the address, switches to online payment or arranges a return, and writes the result to the Dellivery TMS. The operations team can watch every chat and take over.
 
-> **Pilot release.** WhatsApp and voice sending are simulated. Read [Known limitations](#known-limitations) before using it with real customers.
-
 ## Live demo
 
 - **Live Ops Console & Chat (Vercel):** https://second-knock.vercel.app/
