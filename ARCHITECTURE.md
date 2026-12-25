@@ -28,6 +28,21 @@ flowchart TB
     Worker <--> Mongo
 ```
 
+## Production deployment
+
+```mermaid
+flowchart LR
+    Browser --> Vercel["Vercel<br/>React site"]
+    Browser -->|"/api/* with X-API-Key"| Render["Render<br/>FastAPI, Docker"]
+    Render --> Atlas[("MongoDB Atlas")]
+    Render --> Redis[("Render Redis")]
+    Render --> TMS["Dellivery TMS sandbox"]
+    Render -->|masked text only| OpenAI["OpenAI"]
+```
+
+- Vercel serves only the static site: https://second-knock.vercel.app/. The browser calls the API on Render directly: https://secondknock.onrender.com.
+- The Render container runs one API process. Reminders and the simulated voice call need the Celery worker, a separate process that `docker-compose.yml` starts and this setup does not include.
+
 ## One customer message
 
 1. `POST /api/chat/{awb}/message` stores the message, cancels any waiting reminder and returns `202`.
@@ -150,6 +165,45 @@ erDiagram
 | One shared API key | Judges can open everything | No user logins and no private chat links |
 
 What we would change first for production: user logins and signed chat links, a Redis lock and rate limiter, and a real WhatsApp channel. See [Known limitations](README.md#known-limitations).
+
+## Project Folder Structure
+
+```
+.
+├── backend/
+│   ├── app/
+│   │   ├── main.py             # FastAPI app
+│   │   ├── agent/              # LangGraph graph, nodes, prompts, safety rules
+│   │   ├── api/
+│   │   │   └── routes/         # chat, conversations, eval_hooks, health, ops, shipments
+│   │   ├── core/               # settings, logging, API key check, errors
+│   │   ├── database/
+│   │   │   └── models/         # shipment, ndr_event, conversation, message, tms_operation, ...
+│   │   ├── integrations/
+│   │   │   └── tms/            # client, rate_limiter, retry
+│   │   ├── services/           # chat, resolution, operations, opt_outs, timeline
+│   │   └── workers/            # celery_app, poller, reminders, voice_fallback
+│   ├── tests/                  # pytest suite
+│   └── Dockerfile
+├── frontend/
+│   ├── src/
+│   │   ├── components/         # layout, shipment table, charts, status
+│   │   ├── lib/                # API client, formatting, polling
+│   │   └── pages/              # dashboard, shipments, conversations, chat, settings
+│   ├── vercel.json             # sends every path to index.html
+│   └── Dockerfile
+├── datasets/
+│   ├── raw/                    # supplied data (.jsonl files are not in Git)
+│   └── analysis/               # statistics without personal data
+├── evaluation/                 # test conversations, runner, results
+├── docs/                       # discovery note, TMS contract, evaluation reports
+├── scripts/                    # smoke test, dataset analysis
+├── .github/workflows/ci.yml    # tests and build on GitHub
+├── docker-compose.yml          # MongoDB, Redis, backend, worker, frontend
+├── .env.example
+├── ARCHITECTURE.md
+└── README.md
+```
 
 ## Modules (`backend/app/`)
 

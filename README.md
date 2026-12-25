@@ -6,11 +6,13 @@ An AI agent that contacts customers after a failed delivery (NDR), in English, H
 
 ## Live demo
 
-**Link:** _not deployed yet_
+- **Live Ops Console & Chat (Vercel):** https://second-knock.vercel.app/
+- **Live Backend API (Render):** https://secondknock.onrender.com ([`/health`](https://secondknock.onrender.com/health), [`/docs`](https://secondknock.onrender.com/docs))
+- **Automated Eval Hooks:** `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages` (`ENABLE_EVAL_HOOKS=true` on Render). See [Grading hooks](#grading-hooks)
 
 ### Test logins
 
-**No login is needed.** The demo is open, so every page works straight away, including in an incognito window.
+**No login is needed.** The demo is open, so every page works straight away, including in an incognito window. `APP_API_KEY` protects `/api/*` on the backend, and the Vercel site sends it automatically (`VITE_APP_API_KEY`), so judges can open `/ops`, `/chat/<AWB>` and `/settings` directly. The grading hooks need only a TMS sandbox key.
 
 | Page | Who uses it |
 |---|---|
