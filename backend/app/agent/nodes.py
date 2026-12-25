@@ -17,8 +17,9 @@ from app.agent.prompts import (
     OPT_OUT_REPLIES,
     SIGN_OFF_REPLIES,
     UNCONFIRMED_REPLIES,
-    build_confirmation_message,
+    asks_if_ordered,
     asks_what_happened,
+    build_confirmation_message,
     build_reply_prompt,
     build_system_prompt,
 )
@@ -257,6 +258,19 @@ _HINDI_WORD_RE = re.compile(
 )
 # Also found in the names of places ("Chai ki Tapri"), so two are needed.
 _HINDI_PARTICLE_RE = re.compile(r"\b(?:ka|ke|ki|ko|paas|pe|se|bhai|bhaiya|ghar|pata)\b", re.IGNORECASE)
+
+# Plain answers to "did you or someone at home order it?".
+_NOT_ORDERED_RE = re.compile(
+    r"^\W*(?:no|nope|nahi|nahin|नहीं|இல்லை)\W*$|\b(?:not|never|didn['’]?t|did not)\s+(?:\w+\s+)?order"
+    r"|\border\s+(?:hi\s+)?(?:nahi|nahin)\b|ऑर्डर\s+(?:ही\s+)?नहीं|ஆர்டர்\s+செய்யவில்லை",
+    re.IGNORECASE,
+)
+_ORDERED_RE = re.compile(r"^\W*(?:yes|yeah|yep|haa?n|ji|हाँ|हां|जी|ஆம்|ஆமாம்)(?:\s+(?:ji|जी|i did|we did))?\W*$", re.IGNORECASE)
+# First digits of the pincodes in the pilot's ten cities. 4006 and 4007 are Thane and Navi Mumbai.
+_PINCODE_CITIES = {
+    "4000": "Mumbai", "4001": "Mumbai", "110": "Delhi", "560": "Bengaluru", "302": "Jaipur", "411": "Pune",
+    "641": "Coimbatore", "226": "Lucknow", "500": "Hyderabad", "600": "Chennai", "800": "Patna",
+}
 
 
 class Extraction(BaseModel):
@@ -725,6 +739,12 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
         and not (done and done.success and done.action is ActionType.PREPAID)
     ):
         intent = Intent.PREPAID  # the LLM does not always see it, and a "yes" would then change nothing
+    elif (
+        len(history) == 1 and asks_if_ordered(history[0]["content"]) and not found
+        and (unclear or intent is Intent.REFUSAL) and not _asks_for_delivery(text, found)
+        and (_NOT_ORDERED_RE.search(text) or _ORDERED_RE.match(text))
+    ):
+        intent = Intent.NOT_ORDERED if _NOT_ORDERED_RE.search(text) else Intent.RESCHEDULE
     elif rejected and (unclear or intent in (Intent.REFUSAL, Intent.NOT_ORDERED)):
         intent = rejected  # the return is dropped at once, never asked again
     elif not returning and intent in (Intent.REFUSAL, Intent.NOT_ORDERED) and _asks_for_delivery(text, found):
@@ -747,7 +767,10 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
         intent = pending
     if INTENT_ACTIONS[intent] is ActionType.ADDRESS_UPDATE and found and found.keys() <= {"date", "slot"}:
         intent = Intent.RESCHEDULE  # only a delivery time was given, so the address is not written again
-    merged = state["entities"].model_copy(update=found)
+    old = state["entities"]
+    merged = old.model_copy(update=found)
+    if old.pincode and merged.pincode != old.pincode and "city" not in found and _is_filled_city(state, old):
+        merged = merged.model_copy(update={"city": None})  # policy_check fills in the new pincode's city
     booked = done and done.success and done.action in BRAND_GATED_ACTIONS
 
     # "Change it again" after a completed action needs new details, not a repeat of the old ones.
@@ -768,12 +791,22 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
     }
 
 
-def _shipment_city(state: AgentState, pincode: str | None) -> str | None:
-    """Return the shipment's city, unless the new pincode belongs to another postal district."""
-    known = state.get("known_pincode")
-    if pincode and known and pincode[:3] != known[:3]:
-        return None
-    return state.get("known_city")
+def _pincode_city(pincode: str | None) -> str | None:
+    """Return the city of a pincode in one of the pilot's cities."""
+    return next((city for start, city in _PINCODE_CITIES.items() if (pincode or "").startswith(start)), None)
+
+
+def _city_for(state: AgentState, pincode: str | None) -> str | None:
+    """Return the city for an address: the shipment's in the same postal district, else the pincode's own."""
+    known_city, known = state.get("known_city"), state.get("known_pincode")
+    if not pincode or (known and pincode[:3] == known[:3]):
+        return known_city
+    return _pincode_city(pincode) or (None if known else known_city)
+
+
+def _is_filled_city(state: AgentState, entities: ExtractedEntities) -> bool:
+    """Return True when the city may come from us and not from the customer, so a new pincode replaces it."""
+    return bool(entities.city) and entities.city in (state.get("known_city"), _pincode_city(entities.pincode))
 
 
 def _is_signing_off(state: AgentState) -> bool:
@@ -800,7 +833,7 @@ def policy_check(state: AgentState) -> AgentState:
         }
 
     missing = [field for field in REQUIRED_FIELDS.get(intent, ()) if not getattr(entities, field)]
-    if "city" in missing and (city := _shipment_city(state, entities.pincode)):
+    if "city" in missing and (city := _city_for(state, entities.pincode)):
         missing.remove("city")
         if entities.pincode:  # filled in only now, because a later pincode can change the city
             entities = entities.model_copy(update={"city": city})
@@ -899,10 +932,10 @@ async def tool_call(state: AgentState, execute: ExecuteFn | None = None) -> Agen
         return _done(state, proposed.action, "confirmed")
     if error == "pincode_unserviceable":  # the customer can fix this one
         return {
-            # The city goes too if it came from the shipment: the next pincode may be elsewhere.
+            # The city goes too if we filled it in: the next pincode may be elsewhere.
             "entities": state["entities"].model_copy(
                 update={"pincode": None}
-                | ({"city": None} if state["entities"].city == state.get("known_city") else {})
+                | ({"city": None} if _is_filled_city(state, state["entities"]) else {})
             ),
             "validation_result": ValidationResult(is_valid=False, errors=[error]),
             "missing_fields": ["pincode"],

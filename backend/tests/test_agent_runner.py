@@ -153,9 +153,9 @@ async def test_slot_and_city_are_asked_before_any_write(chat) -> None:
     assert (await chat.confirm("evening", slot="evening"))["outcome"].success
 
     other = Chat()
-    first = await other.say("12 MG Road 411001", **{**ADDRESS, "city": None})
+    first = await other.say("12 MG Road 700001", **{**ADDRESS, "city": None, "pincode": "700001"})
     assert first["missing_fields"] == ["city"] and other.writes == []
-    assert (await other.confirm("Pune", city="Pune"))["outcome"].success
+    assert (await other.confirm("Kolkata", city="Kolkata"))["outcome"].success
 
 
 @pytest.mark.asyncio
@@ -286,8 +286,10 @@ async def test_city_is_not_kept_when_the_first_pincode_was_refused(chat) -> None
     chat.db["shipments"].docs[0].update(city="Pune", pincode="411001")
     chat.tms.check_pincode.side_effect = [{"serviceable": False}, {"serviceable": True}]
     await chat.confirm("It is 12 MG Road, 411002", **{**ADDRESS, "city": None, "pincode": "411002"})
-    assert (await chat.say("560001", pincode="560001"))["missing_fields"] == ["city"]
+    assert (await chat.say("700001", pincode="700001"))["missing_fields"] == ["city"]
     assert chat.writes == []
+    result = await chat.say("560001", pincode="560001")
+    assert result["missing_fields"] == [] and result["pending_action"].entities.city == "Bengaluru"
 
 
 @pytest.mark.asyncio

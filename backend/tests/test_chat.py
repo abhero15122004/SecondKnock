@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from app.agent.schemas import ActionType
+from app.agent.schemas import ActionType, Intent
 from app.api.dependencies import get_db
 from app.api.routes.chat import get_tms_client
 from app.core.exceptions import AppError, ResourceNotFoundError
@@ -631,3 +631,48 @@ async def test_off_topic_question_after_a_missed_call_is_no_explanation(chat, te
     await _open_unreachable(chat)
     result = await chat.say(text, intent=label)
     assert result["outcome"].action is ActionType.REDIRECT and result["missing_fields"] == []
+
+
+async def _open_not_ordered(chat, language: str = "en") -> str:
+    chat.db["shipments"].docs[0] |= {"reason_code": "NOT_ORDERED", "preferred_language": language}
+    assert await service.start_outreach(chat.db, chat.tms, "A1")
+    return chat.db["messages"].docs[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "question", "refused"), [
+    ("en", "Did you or someone at home order it?", "refused"),
+    ("hi", "घर में किसी ने ऑर्डर किया था?", "मना किया"),
+    ("hinglish", "ghar mein kisi ne order kiya tha?", "mana kiya"),
+    ("ta", "ஆர்டர் செய்தீர்களா?", "மறுக்கப்பட்டதாக"),
+])
+async def test_not_ordered_opening_asks_who_ordered_it(chat, language, question, refused) -> None:
+    opening = await _open_not_ordered(chat, language)
+    assert question in opening and refused not in opening
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["other", "status_enquiry", "refusal", "not_ordered"])
+@pytest.mark.parametrize("text", [
+    "NOT ORDERED", "No", "I did not order this", "ORDER NAHI KIYA", "ऑर्डर नहीं किया", "ஆர்டர் செய்யவில்லை",
+])
+async def test_not_ordered_answer_asks_before_the_return(chat, text, label) -> None:
+    await _open_not_ordered(chat)
+    result = await chat.say(text, intent=label)
+    assert result["pending_action"].action is ActionType.RTO and result["awaiting_confirmation"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["other", "status_enquiry"])
+@pytest.mark.parametrize("text", ["Yes", "haan ji", "हाँ", "ஆம்"])
+async def test_ordered_answer_asks_for_a_day_and_slot(chat, text, label) -> None:
+    await _open_not_ordered(chat)
+    result = await chat.say(text, intent=label)
+    assert result["missing_fields"] == ["date", "slot"] and result["pending_action"] is None
+
+
+@pytest.mark.asyncio
+async def test_not_ordered_but_wanted_is_no_return(chat) -> None:
+    await _open_not_ordered(chat)
+    result = await chat.say("I didn't order it, but please deliver it anyway", intent="refusal")
+    assert result["intent"] is Intent.RESCHEDULE and result["pending_action"] is None

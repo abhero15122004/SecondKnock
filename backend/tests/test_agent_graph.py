@@ -224,9 +224,41 @@ def test_only_the_pincode_is_asked_when_the_city_is_known():
 def test_city_is_asked_when_the_pincode_is_from_elsewhere():
     known = {"known_city": "Pune", "known_pincode": "411001"}
     store = Store()
-    llm = FakeLLM(_address(pincode="560001"), ("en", "other", {"city": "Bengaluru"}))
-    assert send(llm, "it is 12 lotus villa, 560001", store, **known)["missing_fields"] == ["city"]
-    assert send(llm, "Bengaluru", store, **known)["entities"].city == "Bengaluru"
+    llm = FakeLLM(_address(pincode="700001"), ("en", "other", {"city": "Kolkata"}))
+    assert send(llm, "it is 12 lotus villa, 700001", store, **known)["missing_fields"] == ["city"]
+    assert send(llm, "Kolkata", store, **known)["entities"].city == "Kolkata"
+
+
+@pytest.mark.parametrize(("pincode", "city"), [
+    ("400021", "Mumbai"), ("110016", "Delhi"), ("560038", "Bengaluru"), ("302001", "Jaipur"), ("641001", "Coimbatore"),
+    ("226010", "Lucknow"), ("500001", "Hyderabad"), ("600001", "Chennai"), ("800001", "Patna"), ("411021", "Pune"),
+])
+def test_city_comes_from_a_pincode_in_another_pilot_city(pincode, city):
+    known = {"known_city": "Kolkata", "known_pincode": "700001"}
+    out = send(FakeLLM(_address(pincode=pincode)), f"it is 12 lotus villa, {pincode}", **known)
+    assert out["missing_fields"] == [] and out["entities"].city == city
+    assert out["pending_action"].action is ActionType.ADDRESS_UPDATE and city in out["messages"][-1]["content"]
+
+
+def test_navi_mumbai_is_not_called_mumbai():
+    known = {"known_city": "Pune", "known_pincode": "411001"}
+    assert send(FakeLLM(_address(pincode="400703")), "12 lotus villa, 400703", **known)["missing_fields"] == ["city"]
+
+
+@pytest.mark.parametrize(("second", "city", "missing"), [("560001", "Bengaluru", []), ("700001", None, ["city"])])
+def test_filled_city_follows_a_corrected_pincode(second, city, missing):
+    known, store = {"known_city": "Mumbai", "known_pincode": "400013"}, Store()
+    llm = FakeLLM(_address(pincode="411021"), ("en", "address_correction", {"pincode": second}))
+    assert send(llm, "it is 12 lotus villa, 411021", store, **known)["entities"].city == "Pune"
+    out = send(llm, f"sorry, pincode is {second}", store, **known)
+    assert out["entities"].city == city and out["missing_fields"] == missing
+
+
+def test_city_typed_by_the_customer_stays_when_the_pincode_is_corrected():
+    known, store = {"known_city": "Pune", "known_pincode": "411001"}, Store()
+    llm = FakeLLM(_address(city="Thane", pincode="400601"), ("en", "address_correction", {"pincode": "400602"}))
+    send(llm, "it is 12 lotus villa, Thane, 400601", store, **known)
+    assert send(llm, "sorry, pincode is 400602", store, **known)["entities"].city == "Thane"
 
 
 def test_customer_city_wins_over_the_shipment():

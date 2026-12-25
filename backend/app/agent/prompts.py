@@ -35,6 +35,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "unreachable": "We tried to call and message you about the delivery but got no reply.",
         "address": "We could not deliver it because the address was incomplete or hard to find.",
         "refused": "We were told that the delivery was refused.",
+        "not_ordered": "We were told that you did not order this parcel.",
         "payment": "We could not deliver it because the payment was not ready.",
         "later": "The delivery was put on hold for a later date.",
         "other": "We could not deliver it.",
@@ -42,6 +43,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "ask": "When should we try again? Please reply with a day and time: morning, afternoon or evening.",
         "ask_address": "Please reply with the full address, city and pincode.",
         "ask_refused": "Do you still want it? If yes, please reply with a day and time.",
+        "ask_not_ordered": "Did you or someone at home order it? If yes, please reply with a day and time. If not, reply NOT ORDERED.",
         "ask_unreachable": "Please tell us what happened. If your phone number has changed, let us know. To get your parcel, reply with a day and time: morning, afternoon or evening.",
         "ask_payment": "You can pay online with a payment link, or pay cash at a new delivery. Reply PAY ONLINE, or a day and time: morning, afternoon or evening.",
         "days": "Choose any day from today to 3 days ahead, except Sunday.",
@@ -56,6 +58,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "unreachable": "हमने डिलीवरी के लिए आपको कॉल और मैसेज किया, लेकिन कोई जवाब नहीं मिला।",
         "address": "पता अधूरा होने या न मिलने के कारण डिलीवरी नहीं हो पाई।",
         "refused": "हमें बताया गया कि डिलीवरी लेने से मना किया गया।",
+        "not_ordered": "हमें बताया गया कि आपने यह पार्सल ऑर्डर नहीं किया था।",
         "payment": "पेमेंट तैयार न होने के कारण डिलीवरी नहीं हो पाई।",
         "later": "डिलीवरी को आगे की तारीख के लिए रोका गया है।",
         "other": "आपका पार्सल डिलीवर नहीं हो पाया।",
@@ -63,6 +66,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "ask": "हम दोबारा कब आएं? कृपया दिन और समय बताएं: सुबह, दोपहर या शाम।",
         "ask_address": "कृपया पूरा पता, शहर और पिनकोड भेजें।",
         "ask_refused": "क्या आपको यह पार्सल चाहिए? अगर हाँ, तो कृपया दिन और समय बताएं।",
+        "ask_not_ordered": "क्या यह आपने या घर में किसी ने ऑर्डर किया था? अगर हाँ, तो कृपया दिन और समय बताएं। अगर नहीं, तो ऑर्डर नहीं किया लिखें।",
         "ask_unreachable": "कृपया बताएं क्या हुआ था। अगर आपका फ़ोन नंबर बदल गया है, तो हमें बताएं। पार्सल पाने के लिए दिन और समय बताएं: सुबह, दोपहर या शाम।",
         "ask_payment": "आप पेमेंट लिंक से ऑनलाइन भुगतान कर सकते हैं, या नई डिलीवरी पर कैश दे सकते हैं। ऑनलाइन पेमेंट लिखें, या दिन और समय बताएं: सुबह, दोपहर या शाम।",
         "days": "आज से 3 दिन के अंदर का कोई भी दिन चुनें, रविवार को छोड़कर।",
@@ -77,6 +81,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "unreachable": "Humne delivery ke liye aapko call aur message kiya, lekin koi reply nahi mila.",
         "address": "Address adhoora hone ya na milne ki wajah se delivery nahi ho payi.",
         "refused": "Humein bataya gaya ki delivery lene se mana kiya gaya.",
+        "not_ordered": "Humein bataya gaya ki aapne yeh parcel order nahi kiya tha.",
         "payment": "Payment ready na hone ki wajah se delivery nahi ho payi.",
         "later": "Delivery ko aage ki date ke liye roka gaya hai.",
         "other": "Aapka parcel deliver nahi ho paya.",
@@ -84,6 +89,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "ask": "Hum dobara kab aayein? Please din aur time batayein: subah, dopahar ya shaam.",
         "ask_address": "Please poora address, city aur pincode bhejein.",
         "ask_refused": "Kya aapko yeh parcel chahiye? Agar haan, to please din aur time batayein.",
+        "ask_not_ordered": "Kya yeh aapne ya ghar mein kisi ne order kiya tha? Agar haan, to please din aur time batayein. Agar nahi, to ORDER NAHI KIYA likhein.",
         "ask_unreachable": "Please batayein kya hua tha. Agar aapka phone number badal gaya hai, to humein batayein. Parcel paane ke liye din aur time batayein: subah, dopahar ya shaam.",
         "ask_payment": "Aap payment link se online pay kar sakte hain, ya nayi delivery par cash de sakte hain. ONLINE PAYMENT likhein, ya din aur time batayein: subah, dopahar ya shaam.",
         "days": "Aaj se 3 din ke andar ka koi bhi din chunein, Sunday chhodkar.",
@@ -98,6 +104,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "unreachable": "டெலிவரி குறித்து உங்களை அழைத்தோம், செய்தியும் அனுப்பினோம், ஆனால் பதில் வரவில்லை.",
         "address": "முகவரி முழுமையாக இல்லாததால் அல்லது கண்டுபிடிக்க முடியாததால் டெலிவரி செய்ய முடியவில்லை.",
         "refused": "டெலிவரி மறுக்கப்பட்டதாக எங்களுக்குத் தகவல் வந்தது.",
+        "not_ordered": "இந்தப் பார்சலை நீங்கள் ஆர்டர் செய்யவில்லை என்று எங்களுக்குத் தகவல் வந்தது.",
         "payment": "பணம் தயாராக இல்லாததால் டெலிவரி செய்ய முடியவில்லை.",
         "later": "டெலிவரி வேறொரு தேதிக்கு நிறுத்தி வைக்கப்பட்டுள்ளது.",
         "other": "உங்கள் பார்சலை டெலிவரி செய்ய முடியவில்லை.",
@@ -105,6 +112,7 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
         "ask": "மீண்டும் எப்போது வரலாம்? நாள் மற்றும் நேரத்தைத் தெரிவிக்கவும்: காலை, மதியம் அல்லது மாலை.",
         "ask_address": "முழு முகவரி, நகரம் மற்றும் பின்கோடை அனுப்பவும்.",
         "ask_refused": "இந்தப் பார்சல் உங்களுக்கு வேண்டுமா? வேண்டும் என்றால், நாள் மற்றும் நேரத்தைத் தெரிவிக்கவும்.",
+        "ask_not_ordered": "இதை நீங்களோ வீட்டில் யாராவதோ ஆர்டர் செய்தீர்களா? ஆம் என்றால், நாள் மற்றும் நேரத்தைத் தெரிவிக்கவும். இல்லை என்றால், ஆர்டர் செய்யவில்லை என்று அனுப்பவும்.",
         "ask_unreachable": "என்ன நடந்தது என்று சொல்லவும். உங்கள் தொலைபேசி எண் மாறியிருந்தால் தெரிவிக்கவும். பார்சலைப் பெற நாள் மற்றும் நேரத்தைத் தெரிவிக்கவும்: காலை, மதியம் அல்லது மாலை.",
         "ask_payment": "கட்டண இணைப்பு மூலம் ஆன்லைனில் செலுத்தலாம், அல்லது புதிய டெலிவரியின் போது பணமாகச் செலுத்தலாம். ஆன்லைன் பேமெண்ட் என்று அனுப்பவும், அல்லது நாள் மற்றும் நேரத்தைத் தெரிவிக்கவும்: காலை, மதியம் அல்லது மாலை.",
         "days": "இன்று முதல் 3 நாட்களுக்குள் ஒரு நாளைத் தேர்வு செய்யவும், ஞாயிறு தவிர.",
@@ -117,7 +125,8 @@ _OPENING_PARTS: dict[Language, dict[str, str]] = {
 
 # Words found in reason codes, checked in this order. Unknown codes use the general text.
 _REASON_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("refused", ("refus", "reject", "cancel", "not_ordered")),
+    ("not_ordered", ("not_order", "never_order", "did_not_order")),
+    ("refused", ("refus", "reject", "cancel")),
     ("payment", ("cod", "cash", "payment", "money")),
     ("address", ("address", "landmark", "pincode")),
     ("later", ("resched", "future", "later", "postpone")),
@@ -163,6 +172,11 @@ def build_handled_message(
 def asks_what_happened(text: str) -> bool:
     """Return True for the opening message sent when our calls and messages got no reply."""
     return any(parts["ask_unreachable"] in text for parts in _OPENING_PARTS.values())
+
+
+def asks_if_ordered(text: str) -> bool:
+    """Return True for the opening message sent when the courier noted that the parcel was not ordered."""
+    return any(parts["ask_not_ordered"] in text for parts in _OPENING_PARTS.values())
 
 
 # The one last message after STOP. Nothing is sent after it.
