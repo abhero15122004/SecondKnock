@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from app.agent.schemas import ActionType, Intent
+from app.agent.schemas import ActionType, Intent, ValidationResult
 from app.api.dependencies import get_db
 from app.api.routes.chat import get_tms_client
 from app.core.exceptions import AppError, ResourceNotFoundError
@@ -143,7 +143,9 @@ async def test_shipment_opt_out_covers_new_conversation(unseen) -> None:
 
 
 @pytest.mark.asyncio
-async def test_rapid_messages_are_answered_together(chat) -> None:
+async def test_rapid_messages_are_answered_together(chat, monkeypatch) -> None:
+    # On a Saturday "tomorrow" is a Sunday, and the agent would ask for another day.
+    monkeypatch.setattr("app.agent.nodes.validate_reattempt_date", lambda *_: ValidationResult(is_valid=True))
     seen = []
 
     async def llm(messages, schema=None):
@@ -439,7 +441,9 @@ def api(unseen, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_post_then_history(api, unseen) -> None:
+async def test_post_then_history(api, unseen, monkeypatch) -> None:
+    # On a Saturday "tomorrow" is a Sunday, and the agent would ask for another day.
+    monkeypatch.setattr("app.agent.nodes.validate_reattempt_date", lambda *_: ValidationResult(is_valid=True))
     empty = (await api.get("/api/chat/NEW1/history")).json()
     assert (empty["messages"], empty["turn_status"]) == ([], "idle")
 
