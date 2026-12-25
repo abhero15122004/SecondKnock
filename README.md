@@ -1,4 +1,4 @@
-# Dellivery NDR Rescue
+# SecondKnock — Dellivery NDR Rescue
 
 An AI agent that contacts customers after a failed delivery (NDR), in English, Hindi, Hinglish or Tamil. It agrees a new slot, corrects the address, switches to online payment or arranges a return, and writes the result to the Dellivery TMS. The operations team can watch every chat and take over.
 
@@ -6,7 +6,10 @@ An AI agent that contacts customers after a failed delivery (NDR), in English, H
 
 - **Live Ops Console & Chat (Vercel):** https://second-knock.vercel.app/
 - **Live Backend API (Render):** https://secondknock.onrender.com ([`/health`](https://secondknock.onrender.com/health), [`/docs`](https://secondknock.onrender.com/docs))
+- **Source code (GitHub):** https://github.com/abhero15122004/SecondKnock
 - **Automated Eval Hooks:** `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages` (`ENABLE_EVAL_HOOKS=true` on Render). See [Grading hooks](#grading-hooks)
+
+If the backend has been idle, the first page can take about a minute to load.
 
 ### Test logins
 
@@ -27,18 +30,18 @@ All data comes from the hackathon's TMS sandbox. `STOP` cannot be undone in the 
 | M1 | Discovery note | Done: [docs/discovery.md](docs/discovery.md) |
 | M2 | TMS client: retries, backoff, rate limit, paging, safe repeat writes | Done |
 | M3 | Agent: opening per failure reason, four languages, slot, address with pincode check, prepaid, read-back, polite closing | Done |
-| M3 | One reminder when there is no reply | Done, needs the Celery worker. Shown in the web chat |
+| M3 | One reminder when there is no reply | Done, shown in the web chat. Needs the Celery worker, which Docker Compose starts. The live demo runs without it |
 | M4 | TMS write-back and a timeline per shipment | Done |
 | M5 | Ops console: list, filters, chat view, takeover, metrics | Done |
 | M6 | PII masking, no refund or discount promises, STOP | Done. Landmarks are not masked, see [Open legal question](#open-legal-question) |
 | G1 | Evaluation on the 300 sample conversations, cost per rescue | Done: 300/300 with gpt-4o-mini on a simulated TMS, about ₹0.03 of OpenAI cost per rescue. [Report](docs/eval_report.md) |
 | G2 | Settings per brand | Done |
-| Bonus | Pincode serviceability check | Done |
+| Bonus | Pincode serviceability check | Done. A pincode without 6 digits is asked for again |
 | Bonus | Replies in Tamil and Hindi script | Done |
 | Bonus | Voice call to customers who do not reply | **Simulated.** The step runs and is logged, but nobody is called |
 | | Real WhatsApp messages | **Not built.** The channel is a web chat |
 
-The 300 conversations were also used while improving the agent, so that score is not from unseen data. On 30 conversations written afterwards, the first run scored [29/30](docs/unseen_eval_report.md), and [30/30](docs/unseen_eval_rerun_report.md) after a fix.
+The 300 conversations were also used while improving the agent, so that score is not from unseen data. On 30 conversations written afterwards, the first run scored [29/30](docs/unseen_eval_report.md), and [30/30](docs/unseen_eval_rerun_report.md) after a fix. Later rules (Hinglish detection, city from the pincode, abuse, wrong pincodes) were checked with automated tests, not with another live run.
 
 ## Documentation
 
@@ -197,7 +200,7 @@ POST /api/eval/conversations/{conversation_id}/messages
 ## Tests and evaluation
 
 ```powershell
-backend\.venv\Scripts\pytest.exe -q backend\tests                          # no live services
+backend\.venv\Scripts\pytest.exe -q backend\tests                          # 1,301 tests, no live services
 npm --prefix frontend run build
 backend\.venv\Scripts\python.exe -m evaluation.run_eval --mode mock         # rules only, free
 backend\.venv\Scripts\python.exe -m evaluation.run_eval --mode live         # real model, uses OpenAI
@@ -210,6 +213,7 @@ The smoke test needs the API, MongoDB and Redis running, plus TMS and OpenAI key
 ## Known limitations
 
 - **Messaging and voice are simulated.** Customers write in the web chat. Reminders appear in the web chat and voice calls are only logged; both are marked `dry_run`. Customer phone numbers are not stored, so a real channel needs them from the TMS.
+- **No reminders on the live demo.** Render runs only the API there. Reminders and the simulated voice call need the Celery worker, so run the project with Docker Compose to see them.
 - **Run one API worker.** Conversation locks and the TMS rate limiter live in one process. More workers could overwrite chats and exceed the TMS limit. The planned fix is a Redis lock per conversation and a shared rate limiter.
 - **Demo-level access control.** There is one shared API key, visible in the browser, and callers choose their own brand. The `?token=` in chat links is passed on but not checked, so anyone with an AWB can open that chat. Real use needs user logins and signed links.
 - **Automatic outreach is off by default.** Without `ENABLE_AUTO_POLL=true`, NDRs are synced with a button and the first message goes out when a chat is opened, at any hour. Even when it is on, messages only reach the web chat.
@@ -228,11 +232,11 @@ Phone numbers, emails, payment IDs, house numbers and street names are masked be
 
 | Date | Tool | Used for |
 |---|---|---|
-| 21–23 Dec 2026 | _To be filled in by the author_ | Project setup, TMS client, first agent, chat and console |
+| 21–23 Dec 2026 | Gemini | Project setup, TMS client, first agent, chat and console |
 | 24 Dec 2026 | Claude Code (Claude Opus 5.6) | Project review against the brief, agent fixes, read-back before TMS writes, evaluation runner and unseen test set, outreach and reminders, console changes, tests, CI, documentation |
-| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Bug review and fixes (opt-outs, repeat failures, unclear replies, Hinglish detection), tests, deployment checks, `ARCHITECTURE.md`, this log |
+| 25–26 Dec 2026 | Claude Code (Claude Opus 5.6) | Bug review and fixes (opt-outs, repeat failures, unclear replies, Hinglish and abuse detection, wrong pincodes), tests, deployment checks, `ARCHITECTURE.md`, `README.md` |
 
-**How it was used:** the author set the tasks, chose the scope, tested the app by hand, reported bugs, approved the paid model runs, and decided what to publish and deploy. Claude Code wrote code, tests and documents from those instructions. The checks were the automated tests, the evaluation on labelled conversations and trials against the TMS sandbox.
+**How it was used:** the author set the tasks, chose the scope, tested the app by hand, reported bugs, approved the paid model runs, and decided what to publish and deploy. From 24 December, Claude Code wrote code, tests and documents from those instructions. The checks were the automated tests, the evaluation on labelled conversations and trials against the TMS sandbox.
 
 ## Repository
 
@@ -242,6 +246,6 @@ Phone numbers, emails, payment IDs, house numbers and street names are masked be
 | `frontend/` | Operations console and customer chat |
 | `evaluation/` | Benchmark on 300 labelled conversations |
 | `scripts/` | Smoke test and dataset analysis |
-| `datasets/` | `raw/` is supplied data (ignored by Git), `analysis/` holds statistics without personal data |
-| `ARCHITECTURE.md` | Diagrams, data model, trade-offs |
+| `datasets/` | `raw/` is supplied data (the `.jsonl` files are ignored by Git), `analysis/` holds statistics without personal data |
+| `ARCHITECTURE.md` | Diagrams, deployment, folder structure, data model, trade-offs |
 | `docs/` | Discovery note, TMS contract, evaluation reports |
