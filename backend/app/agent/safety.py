@@ -115,6 +115,16 @@ _SEND_STOP_RE = re.compile(
     r"|அனுப்ப\s*வேண்டாம்|அனுப்பாத|நிறுத்து|நிறுத்தவும்"
     r"|\banuppa\s*(?:vendaa?m|venaa?m)|\banuppaa?th|\bniruthu"
 )
+# "Don't call, just come tomorrow" refuses the call, not the delivery or our messages.
+_NO_CALL_RE = re.compile(
+    r"\b(?:do not|don't|dont|never)\s+call\s+me\b|\bcalls?\s+(?:mat|nahi|nahin|na)\s+(?:kar\w*|chahiye)"
+)
+_COME_ANYWAY_RE = re.compile(
+    r"\b(?:aa\s?jao|aa\s?jana|aa\s?jaiye|aa\s?jaana|le\s?aao|le\s?aana|(?:bhej|de|pahuncha)\s?(?:do|dena|dijiye|jana))\b"
+    r"|(?:^|[.!,;\n]|\b(?:just|directly|straight|please|pls|and|but|then)\b)\s*"
+    r"(?:come|deliver|bring|drop|send|leave (?:it|the|my))\b(?![^.!?;\n]*\bback\b)"
+)
+_MESSAGE_RE = re.compile(rf"(?!calls?\b){_MSG_NOUN}|\bcontact")
 _DELIVERY_CONTEXT_RE = re.compile(
     r"\b(?:parcel|order|package|saa?maa?n|product|item|delivery|courier"
     r"|aaj|kal|abhi|parso|today|tomorrow|innaikku|naalaikku)\b"
@@ -382,7 +392,12 @@ def _is_stop_clause(clause: str) -> bool:
 
 def detect_stop_intent(text: str) -> bool:
     """Return True when the customer asks to stop being messaged."""
-    return any(_is_stop_clause(c.strip()) for c in _CLAUSE_SPLIT_RE.split(_normalize(text)))
+    text = _normalize(text)
+    if _COME_ANYWAY_RE.search(text):
+        without_call = _NO_CALL_RE.sub(" ", text)
+        if not _MESSAGE_RE.search(without_call):  # "don't call or message me, just come" is still an opt-out
+            text = without_call
+    return any(_is_stop_clause(c.strip()) for c in _CLAUSE_SPLIT_RE.split(text))
 
 
 def is_offer_request(text: str) -> bool:

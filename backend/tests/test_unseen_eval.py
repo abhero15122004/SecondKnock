@@ -11,8 +11,6 @@ from app.agent.schemas import ActionType, DeliverySlot, Language
 
 FILE = Path(__file__).resolve().parents[2] / "evaluation" / "unseen_eval.jsonl"
 DEFAULT_NOW = "2026-12-22T10:00:00+05:30"  # the same Tuesday as NOW in run_eval.py
-# Known gap: "Call mat karna, seedha ... aa jao" (don't call, just come) is read as STOP.
-FALSE_STOPS = {"UNSEEN26"}
 
 if not FILE.exists():  # the Docker image holds only the backend
     pytest.skip("evaluation files are not here", allow_module_level=True)
@@ -35,15 +33,7 @@ def test_labelled_dates_are_bookable() -> None:
             assert DeliverySlot(case["gold"]["slot"])
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        # strict: the test fails once the gap is closed, as a reminder to remove it from FALSE_STOPS.
-        pytest.param(case, marks=pytest.mark.xfail(strict=True)) if case["conversation_id"] in FALSE_STOPS else case
-        for case in CASES
-    ],
-    ids=[case["conversation_id"] for case in CASES],
-)
+@pytest.mark.parametrize("case", CASES, ids=[case["conversation_id"] for case in CASES])
 def test_only_opt_outs_are_read_as_stop(case: dict) -> None:
     stopped = any(detect_stop_intent(text) for text in case["customer_turns"])
     assert stopped == (case["gold"]["action"] == "opt_out")

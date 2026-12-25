@@ -454,6 +454,44 @@ async def test_isolated_conversations_do_not_mute_the_customer(customer_db) -> N
     assert await chat.start_outreach(db, tms, "A2")
 
 
+SANDBOX = ("DLVS4ABFE467", "DLVSB3FF16E5")  # the sandbox gives them all the phone of its first shipment
+
+
+async def _stop(db, tms, awb: str) -> None:
+    await chat.accept_customer_message(db, awb, "STOP")
+    await chat.run_agent_turn(db, tms, awb, llm=AsyncMock())
+
+
+@pytest.mark.asyncio
+async def test_stop_on_a_sandbox_shipment_mutes_only_that_one(customer_db) -> None:
+    db, tms = customer_db, AsyncMock(spec=TMSClient)
+    for awb in SANDBOX:
+        await save_event(db, _event(awb, PHONE))
+    await chat.start_outreach(db, tms, "A2")
+    await schedule_reminder(db, "conv-A2", "A2", enqueue=AsyncMock())
+    await _stop(db, tms, SANDBOX[0])
+
+    assert (await chat.get_history(db, SANDBOX[0]))["turn_status"] == "opted_out"
+    assert not await chat.start_outreach(db, tms, SANDBOX[0])
+    for awb in (SANDBOX[1], "A1"):
+        assert await chat.start_outreach(db, tms, awb)
+        await chat.send_operator_message(db, awb, "hello")
+    assert await send_reminder(db, "conv-A2", send=AsyncMock(), enqueue_voice=AsyncMock()) == "sent"
+
+
+@pytest.mark.asyncio
+async def test_stop_of_the_real_customer_does_not_mute_sandbox_shipments(customer_db) -> None:
+    db, tms = customer_db, AsyncMock(spec=TMSClient)
+    await save_event(db, _event(SANDBOX[0], PHONE))
+    # Saved by an earlier version. It must not mute the customer, nor hide their own STOP later.
+    db["opt_outs"].docs.append({"_id": customer_key(PHONE), "awb": SANDBOX[1]})
+    assert await chat.start_outreach(db, tms, "A2")
+    await _stop(db, tms, "A1")
+    with pytest.raises(AppError):
+        await chat.send_operator_message(db, "A2", "hello")
+    assert await chat.start_outreach(db, tms, SANDBOX[0])
+
+
 @pytest.mark.parametrize(
     "phone", ["9876543210", "09876543210", "+91-98765-43210", "91 9876543210", " (+91) 98765 43210", 9876543210]
 )

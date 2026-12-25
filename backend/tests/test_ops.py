@@ -16,6 +16,7 @@ from app.database.mongodb import mongo_manager
 from app.integrations.tms.client import TMSClient, TMSTimeoutError
 from app.main import app
 from app.services.chat import accept_customer_message, turn_status
+from app.services.operations import sync_ndr_events
 from tests.test_agent_runner import Chat
 
 T0 = datetime(2026, 12, 20, 6, 0, tzinfo=timezone.utc)
@@ -204,13 +205,17 @@ async def test_tenant_scope(api, db) -> None:
 async def test_sync_imports_unseen_reasons_once(api, db, tms) -> None:
     event = {"ndr_id": "N1", "awb": "A1", "brand_id": "B1", "reason_code": "DRONE_LOST", "customer_name": "Ravi",
              "phone": "9876543210", "courier_remark": "called 9876543210", "language": "ta", "attempt_no": 1}
+    none_closed = {"events": [], "next_page": None}
     tms.fetch_ndr_events.side_effect = [
+        none_closed,
         {"events": [event], "next_page": 2},
         {"events": [{"awb": "A2", "reason_code": "X"}, {"reason_code": "no awb"}], "next_page": None},
+        none_closed,
         {"events": [event, {"awb": "A2", "reason_code": "X"}], "next_page": None},
     ]
     first = (await api.post("/api/ops/sync-ndr")).json()
-    assert first == {"fetched": 3, "created": 2, "updated": 0, "invalid": 1, "out_of_scope": 0, "next_page": None}
+    assert first == {"fetched": 3, "created": 2, "updated": 0, "invalid": 1, "out_of_scope": 0, "next_page": None,
+                     "tms_open": None, "tms_closed": None, "missing": None}
     second = (await api.post("/api/ops/sync-ndr")).json()
     assert (second["created"], second["updated"]) == (0, 2)
 
@@ -283,12 +288,119 @@ async def test_sync_stops_at_max_pages_and_respects_scope(api, db, tms) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("through_api", [True, False])
+async def test_sync_fetches_all_pages_by_default(api, db, tms, through_api) -> None:
+    last = 40
+    tms.fetch_ndr_events.side_effect = lambda **q: {
+        "events": [{"ndr_id": f"N{q['page']}", "awb": f"A{q['page']}"}],
+        "next_page": q["page"] + 1 if q["page"] < last else None,
+    }
+    if through_api:
+        result = (await api.post("/api/ops/sync-ndr?status=open")).json()
+    else:
+        result = await sync_ndr_events(db, tms, scope={}, max_pages=None)
+    assert (result["fetched"], result["created"], result["next_page"]) == (last, last, None)
+    assert [call.kwargs["page"] for call in tms.fetch_ndr_events.await_args_list] == list(range(1, last + 1))
+    assert len(db["shipments"].docs) == last
+
+
+class PagedTMS:
+    """Lists NDRs like the real TMS: a fixed page size, a total, and new records at the end."""
+
+    def __init__(self, tms, count: int, size: int = 50) -> None:
+        self.size, self.pages = size, []
+        self.open = [self.ndr(i) for i in range(count)]
+        self.closed: list[dict] = []
+        self.on_read = None
+        tms.fetch_ndr_events.side_effect = self.fetch
+
+    @staticmethod
+    def ndr(number) -> dict:
+        return {"ndr_id": f"N{number}", "awb": f"A{number}", "reason_code": "X"}
+
+    def close(self, index: int) -> None:
+        self.closed.append(self.open.pop(index))
+
+    def fetch(self, *, status, page, per_page) -> dict:
+        self.pages.append((status, page))
+        if self.on_read:
+            self.on_read(status, page)
+        items, start = getattr(self, status), (page - 1) * self.size
+        more = start + self.size < len(items)
+        return {"data": items[start : start + self.size], "page": page, "per_page": self.size,
+                "total": len(items), "next_page": page + 1 if more else None}
+
+
+async def _sync(api) -> dict:
+    return (await api.post("/api/ops/sync-ndr")).json()
+
+
+@pytest.mark.asyncio
+async def test_full_sync_loads_open_and_closed_then_reads_only_what_is_new(api, db, tms) -> None:
+    remote = PagedTMS(tms, 2000)
+    for _ in range(4):
+        remote.close(100)
+    first = await _sync(api)
+    assert (first["tms_open"], first["tms_closed"], first["missing"], first["created"]) == (1996, 4, 0, 2000)
+    assert (await api.get("/api/metrics")).json()["total_ndrs"] == len(db["shipments"].docs) == 2000
+    assert sum(s["status"] == "resolved" for s in db["shipments"].docs) == 4
+    assert len(remote.pages) == 41
+
+    remote.pages.clear()
+    remote.open.append(remote.ndr("NEW"))
+    remote.close(0)
+    second = await _sync(api)
+    assert (second["created"], second["missing"], second["tms_open"], second["tms_closed"]) == (1, 0, 1996, 5)
+    assert remote.pages == [("closed", 1), ("open", 1), ("open", 40)]
+    assert len(db["shipments"].docs) == 2001
+
+
+@pytest.mark.asyncio
+async def test_sync_reads_on_until_nothing_is_missing(api, db, tms) -> None:
+    remote = PagedTMS(tms, 40, size=10)
+    await _sync(api)
+    remote.open.insert(15, remote.ndr("MIDDLE"))
+    assert (await _sync(api))["missing"] == 0
+    assert "AMIDDLE" in {s["awb"] for s in db["shipments"].docs}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("index", [3, 12, 45])
+async def test_ndr_closed_during_a_sync_skips_nothing(api, db, tms, index) -> None:
+    remote = PagedTMS(tms, 60, size=10)
+    remote.on_read = lambda status, page: remote.close(index) if (status, page) == ("open", 4) else None
+    result = await _sync(api)
+    assert len(db["shipments"].docs) == 60 and result["missing"] == 0
+
+
+@pytest.mark.asyncio
+async def test_sync_after_the_tms_was_reset(api, db, tms) -> None:
+    PagedTMS(tms, 30, size=10)
+    await _sync(api)
+    replaced = PagedTMS(tms, 0, size=10)
+    replaced.open = [replaced.ndr(f"R{i}") for i in range(30)]
+    result = await _sync(api)
+    assert (result["created"], result["missing"]) == (30, 0)
+    replaced.pages.clear()
+    assert (await _sync(api))["missing"] == 0 and len(replaced.pages) == 3
+
+
+@pytest.mark.asyncio
+async def test_closed_ndr_does_not_reopen_or_overwrite_a_shipment(api, db, tms) -> None:
+    db["shipments"].docs += [shipment("A0", status="resolved"), shipment("A1", status="escalated")]
+    remote = PagedTMS(tms, 2)
+    remote.close(0), remote.close(0)
+    await _sync(api)
+    assert [s["status"] for s in db["shipments"].docs] == ["resolved", "escalated"]
+
+
+@pytest.mark.asyncio
 async def test_new_failure_reopens_resolved_shipment_only(api, db, tms) -> None:
     db["shipments"].docs += [shipment("A1", status="resolved"), shipment("A2", status="escalated")]
     tms.fetch_ndr_events.return_value = {
         "events": [{"ndr_id": "N1", "awb": "A1"}, {"ndr_id": "N2", "awb": "A2"}], "next_page": None
     }
-    await api.post("/api/ops/sync-ndr")
+    await api.post("/api/ops/sync-ndr?status=open")
     assert [s["status"] for s in db["shipments"].docs] == ["pending", "escalated"]
 
 
@@ -586,3 +698,14 @@ async def test_operator_status_survives_customer_message(api, db) -> None:
     await api.post("/api/shipments/A1/takeover", json={"active": True})
     await accept_customer_message(db, "A1", "hello")
     assert turn_status(db["conversations"].docs[0]) == "human_takeover"
+
+
+@pytest.mark.asyncio
+async def test_needs_human_lists_a_booked_chat_with_a_new_phone_number(api, db) -> None:
+    db["shipments"].docs += [shipment("BOOKED", status="resolved"), shipment("DONE", status="resolved")]
+    db["conversations"].docs += [
+        {"conversation_id": awb, "awb": awb, "status": "resolved", "needs_human": awb == "BOOKED", "created_at": T0}
+        for awb in ("BOOKED", "DONE")
+    ]
+    page = (await api.get("/api/shipments", params={"needs_human": True})).json()
+    assert [(item["awb"], item["needs_human"]) for item in page["items"]] == [("BOOKED", True)]

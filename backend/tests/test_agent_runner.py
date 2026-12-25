@@ -82,7 +82,7 @@ class Chat:
 
     @property
     def writes(self):
-        return [c[0] for c in self.tms.mock_calls if c[0] not in ("get_shipment", "check_pincode")]
+        return [c[0] for c in self.tms.mock_calls if c[0] not in ("get_shipment", "check_pincode", "fetch_ndr_events")]
 
 
 @pytest.fixture
@@ -179,7 +179,8 @@ async def test_return_needs_a_yes(chat, yes) -> None:
 async def test_return_is_not_made_without_a_yes(chat) -> None:
     await chat.say("I don't want it", "refusal")
     assert (await chat.say("I said I don't want it", "refusal"))["awaiting_confirmation"]
-    assert (await chat.say("ok but don't return it"))["awaiting_confirmation"] and chat.writes == []
+    assert not (await chat.say("ok but don't return it"))["awaiting_confirmation"] and chat.writes == []
+    await chat.say("I don't want it", "refusal")
     declined = await chat.say("no")
     assert not declined["awaiting_confirmation"] and declined["outcome"].action is ActionType.REDIRECT
     await chat.say("yes")  # no longer an answer to the return question

@@ -19,8 +19,8 @@ from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.agent.graph import compile_agent_graph
 from app.agent.nodes import ExecuteFn, LLMCallable, openai_llm
-from app.agent.prompts import build_opening_message
-from app.agent.safety import detect_stop_intent
+from app.agent.prompts import build_handled_message, build_opening_message
+from app.agent.safety import IST, detect_stop_intent
 from app.agent.schemas import ActionType, BrandConfig, Language, ProposedAction
 from app.agent.state import AgentMessage, AgentState
 from app.core.exceptions import AppError, ResourceNotFoundError
@@ -111,9 +111,22 @@ async def ensure_conversation(
                 "updated_at": now,
             }
         )
+        await _drop_old_state(database, conversation_id)
     except DuplicateKeyError:
         pass
     return await database["conversations"].find_one({"conversation_id": conversation_id})
+
+
+async def _drop_old_state(database: AsyncDatabase, conversation_id: str) -> None:
+    """Forget what the agent saved for a chat that was cleared, so the new one starts fresh. A STOP stays."""
+    old = await database["agent_states"].find_one({"_id": conversation_id})
+    if not old:
+        return
+    if (old.get("state_snapshot") or {}).get("opted_out"):
+        stopped = {"opted_out": True, "status": "opted_out"}
+        await database["conversations"].update_one({"conversation_id": conversation_id}, {"$set": stopped})
+    else:
+        await database["agent_states"].update_one({"_id": conversation_id}, {"$set": {"state_snapshot": {}}})
 
 
 async def _lookup_shipment(tms_client: TMSClient, awb: str, api_key: str | None) -> dict[str, Any]:
@@ -129,6 +142,13 @@ async def _lookup_shipment(tms_client: TMSClient, awb: str, api_key: str | None)
     nested = body.get("shipment") or body.get("data")
     source = nested if isinstance(nested, dict) else body
     fields = {**read_tms_fields(source), "status": source.get("status")}
+    if str(fields["status"]).upper() == "NDR":
+        fields["status"] = "pending"
+    if not fields.get("reason_code"):  # the shipment does not say why the delivery failed, its NDR does
+        event = await _lookup_ndr(tms_client, awb, api_key)
+        fields = {**fields, **read_tms_fields(event)}
+        if str(event.get("status")).casefold() == "closed":
+            fields["status"] = "resolved"
     wanted = (
         "brand_id", "brand_name", "status", "payment_mode", "city", "pincode", "preferred_language", "reason_code",
         "customer_key",
@@ -139,6 +159,32 @@ async def _lookup_shipment(tms_client: TMSClient, awb: str, api_key: str | None)
     if isinstance(fields.get("cod_amount"), (int, float)):
         details["cod_amount"] = fields["cod_amount"]
     return details
+
+
+async def _lookup_ndr(tms_client: TMSClient, awb: str, api_key: str | None) -> dict[str, Any]:
+    """Return the shipment's open NDR, else its last one, or {} when there is none to read."""
+    try:
+        body = await asyncio.wait_for(
+            tms_client.fetch_ndr_events(awb=awb, api_key=api_key), TMS_LOOKUP_TIMEOUT_SECONDS
+        )
+        events = [event for event in TMSClient.read_page(body)[0] if isinstance(event, dict)]
+    except (TMSClientError, TimeoutError) as exc:
+        logger.info("no NDR details for a new shipment: %s", type(exc).__name__)
+        return {}
+    still_open = [event for event in events if str(event.get("status")).casefold() == "open"]
+    return (still_open or events or [{}])[-1]
+
+
+async def _booked_slot(tms_client: TMSClient, awb: str, api_key: str | None) -> dict[str, str]:
+    """Return {"day", "slot"} of a coming re-attempt in the TMS, or {}."""
+    try:
+        body = await asyncio.wait_for(tms_client.get_shipment(awb, api_key=api_key), TMS_LOOKUP_TIMEOUT_SECONDS)
+    except (TMSClientError, TimeoutError):
+        return {}
+    booked = body.get("next_attempt") if isinstance(body, dict) else None
+    if not isinstance(booked, dict) or str(booked.get("date")) < datetime.now(IST).date().isoformat():
+        return {}
+    return {"day": str(booked.get("date")), "slot": str(booked.get("slot"))}
 
 
 async def ensure_shipment(
@@ -258,7 +304,7 @@ async def accept_customer_message(
     await cancel_reminder(database, conversation_id, "customer_replied")
     blocked = conversation.get("opted_out") or conversation.get("human_takeover")
     changes = {"last_message_id": message_id, "turn_error": None, "updated_at": now}
-    if conversation.get("needs_human") and not blocked:
+    if conversation.get("needs_human") and not blocked and not conversation.get("contact_change"):
         changes["needs_human"] = False  # no longer silent, so the agent goes on
     if not blocked:
         changes |= {"turn_status": "processing", "turn_started_at": now}
@@ -544,8 +590,12 @@ async def start_outreach(
     *,
     api_key: str | None = None,
     conversation_id: str | None = None,
+    tell_handled: bool = False,
 ) -> bool:
-    """Send the first message of an empty chat. Returns False if nothing was sent.
+    """Send the first message of an empty chat. Returns True if it waits for an answer.
+
+    A delivery that is already sorted out gets no question. With `tell_handled`, for someone who
+    opened the chat, a message says so, because an empty chat looks broken.
 
     Safe to call again: a chat with any message, or one that may not be contacted, is left alone.
     Call `schedule_outreach_reminder` after True.
@@ -562,9 +612,11 @@ async def start_outreach(
             await database["conversations"].update_one({"conversation_id": conversation_id}, muted)
             await database["shipments"].update_one({"awb": awb}, muted)
             return False
-        if shipment.get("status") in ("resolved", "delivered"):
+        handled = shipment.get("status") == "resolved"
+        if shipment.get("status") == "delivered" or handled and not tell_handled:
             return False
-        if block_reason(conversation):
+        blocked = block_reason(conversation)
+        if blocked and not (handled and blocked == "resolved"):
             return False
         # Read last, because the shipment lookup can take a few seconds.
         if await database["messages"].find_one({"conversation_id": conversation_id}):
@@ -572,12 +624,16 @@ async def start_outreach(
 
         brand = await load_brand_config(database, shipment.get("brand_id"))
         language = _opening_language(shipment, brand)
-        content = build_opening_message(
+        brand_name = shipment.get("brand_name") or brand.name
+        content = build_handled_message(
+            language, brand=brand_name, awb=awb, **await _booked_slot(tms_client, awb, api_key)
+        ) if handled else build_opening_message(
             language,
-            brand=shipment.get("brand_name") or brand.name,
+            brand=brand_name,
             awb=awb,
             reason_code=shipment.get("reason_code") or (shipment.get("metadata") or {}).get("reason_code"),
             cod_amount=_cod_amount(shipment),
+            offer_prepaid=ActionType.PREPAID in brand.allowed_actions,
         )
         now, message_id = _now(), f"{conversation_id}:opening"
         try:
@@ -601,12 +657,12 @@ async def start_outreach(
         await database["agent_states"].update_one(
             {"_id": conversation_id},
             {
-                "$setOnInsert": {
+                "$set": {
                     "conversation_id": conversation_id,
                     "state_snapshot": {"messages": [entry], "language": language.value},
-                    "created_at": now,
                     "updated_at": now,
-                }
+                },
+                "$setOnInsert": {"created_at": now},
             },
             upsert=True,
         )
@@ -614,7 +670,7 @@ async def start_outreach(
             {"conversation_id": conversation_id}, {"$set": {"language": language.value, "updated_at": now}}
         )
         await _record(database, conversation, TimelineStage.CONTACTED, channel="chat", reason="opening_message")
-    return True
+    return not handled
 
 
 async def schedule_outreach_reminder(database: AsyncDatabase, awb: str) -> None:
@@ -643,7 +699,7 @@ async def set_takeover(database: AsyncDatabase, awb: str, active: bool) -> dict[
     else:
         # With the lock, because a silent turn that is still saving would switch it back on.
         async with _lock_for(conversation_id):
-            released = {"human_takeover": False, "needs_human": False, "updated_at": _now()}
+            released = {"human_takeover": False, "needs_human": False, "contact_change": False, "updated_at": _now()}
             await conversations.update_one(query, {"$set": released})
             await conversations.update_one({**query, "status": "escalated"}, {"$set": {"status": "open"}})
             await database["shipments"].update_one(

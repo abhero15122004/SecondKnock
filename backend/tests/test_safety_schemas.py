@@ -293,6 +293,32 @@ def test_guard_blocks_new_promises(text: str) -> None:
 
 @pytest.mark.parametrize(
     "text",
+    [
+        "Call mat karna, seedha kal shaam ko aa jao", "call mat karna seedha aa jao", "Call mat karo, kal bhej do",
+        "Kal subah bhej dena, call mat karna", "Don't call me, just come tomorrow evening",
+        "Dont call me. Deliver it tomorrow morning", "Please don't call me, leave it with the guard",
+    ],
+)
+def test_no_call_but_deliver_is_not_an_opt_out(text: str) -> None:
+    assert not detect_stop_intent(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Call mat karna", "call mat karo mujhe", "Don't call me", "Don't call me, I don't want the delivery",
+        "Don't call me and don't come", "Call mat karo, parcel mat bhejo", "Don't call me, send it back",
+        "Don't call me, I will come to your office", "Don't call me or message me, just deliver it",
+        "Message mat karo, kal bhej do", "Call mat karna, message mat karna, seedha aa jao",
+        "STOP. Just deliver it", "Don't call me, just deliver it and stop messaging", "Leave me alone, just come tomorrow",
+    ],
+)
+def test_real_opt_outs_still_count(text: str) -> None:
+    assert detect_stop_intent(text)
+
+
+@pytest.mark.parametrize(
+    "text",
     ["No more messages please", "no more msgs", "Ok, no more messages", "please no more messages!",
      "मुझे परेशान मत करो", "मुझे और परेशान मत करो।", "Rehne do, no more msgs"],
 )

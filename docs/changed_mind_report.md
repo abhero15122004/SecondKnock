@@ -2,7 +2,7 @@
 
 - Mode: **live**, model: gpt-4o-mini
 - Dataset: `changed_mind_conversations.jsonl`
-- Conversations: 22, generated 2026-12-24T06:34:59+00:00
+- Conversations: 22, generated 2026-12-24T13:22:14+00:00
 - TMS and MongoDB were simulated in memory, so nothing was booked.
 
 ## Outcomes
@@ -93,10 +93,10 @@ Agent errors: none. Fallback replies: 0.
 
 | Item | Result |
 |---|---|
-| Tokens | {'input': 42570, 'output': 2636} |
-| OpenAI cost of this run | ₹0.7386 |
-| Per conversation | ₹0.0336 |
-| Per correct rescue (reattempt, address or prepaid accepted by the TMS) | ₹0.0410 |
+| Tokens | {'input': 45004, 'output': 2650} |
+| OpenAI cost of this run | ₹0.7733 |
+| Per conversation | ₹0.0351 |
+| Per correct rescue (reattempt, address or prepaid accepted by the TMS) | ₹0.0430 |
 | Reattempts **scheduled** | 15 |
 | Deliveries **confirmed** | not measurable: the sandbox only schedules reattempts |
 

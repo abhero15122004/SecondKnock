@@ -12,10 +12,13 @@ from langgraph.graph import END
 from pydantic import BaseModel, TypeAdapter
 
 from app.agent.prompts import (
+    CONTACT_CHANGE_REPLIES,
     FALLBACK_REPLIES,
     OPT_OUT_REPLIES,
+    SIGN_OFF_REPLIES,
     UNCONFIRMED_REPLIES,
     build_confirmation_message,
+    asks_what_happened,
     build_reply_prompt,
     build_system_prompt,
 )
@@ -124,6 +127,80 @@ _HOLD_RE = re.compile(
 )
 _CANCEL_RE = re.compile(r"\bcancel|कैंसल|रद्द|ரத்து", re.IGNORECASE)
 _RETURN_RE = re.compile(r"\breturn|\bwa?a?pa?s|\bcancel|वापस|कैंसल|रद्द|ரத்து|திருப்பி", re.IGNORECASE)
+# Thanks, goodbye and "nothing else". Matched on the customer's words, because the LLM can take them for a refusal.
+_CLOSING_RE = re.compile(
+    r"\b(?:thank\s?(?:s|you|u|q)|thanku|thnx|thx|tysm|shukriya|dhanyava+d|(?:good\s?)?bye|nothing (?:else|more)|no more help"
+    r"|that'?s (?:all|it)|(?:aur )?kuch (?:aur )?(?:nahi|nahin)|bas(?: (?:itna )?hi)?|(?:bas )?ho gaya|done)\b"
+    r"|धन्यवाद|शुक्रिया|थैंक\s?यू|थैंक्स|(?:और )?कुछ (?:और )?नहीं|बस|हो गया|நன்றி|அவ்வளவுதான்|போதும்",
+    re.IGNORECASE,
+)
+_CLOSING_FILLER_RE = re.compile(
+    rf"{_YES}|{_FILLER}|\b(?:thee?ke?|thike|so|very|much|a lot|all|good|great|nice|fine|cool|you|u|bhai|bro|and|aur|for|your"
+    r"|the|help|now|ab|bahut|bohot|se)\b|बहुत|भाई",
+    re.IGNORECASE,
+)
+_REFUSING_RE = re.compile(
+    r"\b(?:reject|refus|rehne do|leave it|take it|send it|not needed)|नहीं|वापस|வேண்டாம்", re.IGNORECASE
+)
+# "Don't return it" and "change nothing" turn a return down.
+_KEEP_PARCEL_RE = re.compile(
+    r"\b(?:don['’]?t|do not|not|mat)\s+(?:(?:want|need|to|the|a|please)\s+){0,3}(?:return|cancel|wa?a?pa?s)"
+    r"|\b(?:return|cancel|wa?a?pa?s)\w*\s+(?:mat|nahi|nahin)\b|(?:वापस|कैंसल|रद्द)\s*(?:मत|नहीं)"
+    r"|\bkuch\s+(?:bhi\s+)?(?:mat|nahi)\s+badal|कुछ\s+(?:भी\s+)?(?:मत|नहीं)\s+बदल"
+    r"|\b(?:don['’]?t|do not)\s+change|\bno changes?\b|திருப்பி\s*அனுப்ப\s*வேண்டாம்",
+    re.IGNORECASE,
+)
+_DELIVER_RE = re.compile(
+    r"\bdeliver|\bbhej\s?(?:do|dena|dijiye|dijie|den)\b|\bde\s?(?:do|dena|dijiye|dijie)\b|\ble\s?aa?o\b|\bbring it\b"
+    r"|\b(?:i|we)\s+(?:do\s+)?(?:want|need)\s+(?:it|this|the|my)\b|\bchahiye\b"
+    r"|डिलीवर|डिलिवर|भेज\s*(?:दो|दीजिए|दीजिये|दें)|चाहिए|டெலிவரி|கொண்டு\s*வா|\bஅனுப்புங்கள்",
+    re.IGNORECASE,
+)
+# "Haan, bhej do" can also mean "yes, send it back", so the return is read out again.
+_YES_SEND_RE = re.compile(r"\bbhej\s?\w+|भेज\s*\S+|அனுப்புங்கள்", re.IGNORECASE)
+# "Don't deliver", "nahi chahiye". "Nahi, chahiye" and "nahi nahi deliver kijiye" are not matched.
+_NO_DELIVERY_RE = re.compile(
+    r"\b(?:don['’]?t|do not|not|never|mat|no)\s+(?:\w+\s+)?(?:deliver|want|need|send|bhej|come|aana|aao|aaiye)"
+    r"|\b(?:deliver\w*|bhej\w*)\s+(?:\w+\s+)?(?:mat|nahi|nahin)\b|\bnahi[n]?\s+(?:\w+\s+)?chahiye|\bchahiye\s+(?:hi\s+)?nahi"
+    r"|नहीं\s*चाहिए|मत\s*भेज|(?:डिलीवर\w*|भेज\w*)\s*(?:मत|नहीं)|வேண்டாம்",
+    re.IGNORECASE,
+)
+
+# A request in the first place, not a remark such as "why did you deliver it?" or "the delivery boy came".
+_DELIVERY_REQUEST_RE = re.compile(
+    r"(?:^|[.!?,;\n]|\b(?:please|pls|just|kindly|(?:can|could|will) you|you can|and|so|then|but)\b)\s*(?:(?:please|just)\s+)?"
+    r"(?:deliver|bring|come)\b"
+    r"|\bdeliver\w*\s+(?:\w+\s+){0,2}(?:kar\s?(?:do|dena|dijiye|dijie|den)|kijiye|karo|karwa)\b"
+    r"|\bbhej\s?(?:do|dena|dijiye|dijie|den)\b"
+    r"|(?:डिलीवर|डिलिवर)\S*\s+कर|भेज\s*(?:दो|दीजिए|दीजिये|दें)|டெலிவரி\s*செய்யுங்கள்|அனுப்புங்கள்|கொண்டு\s*வா",
+    re.IGNORECASE,
+)
+
+# "My number is different", "alternate number", "call me on this number". It has to be about a number:
+# "wrong phone" can be the product, and an order or flat number is something else.
+_NUMBER = r"(?:\bnumbers?\b|\bnumbar\b|\bnambar\b|नंबर|नम्बर|நம்பர்|எண்)"
+_CHANGED = (
+    r"(?:\b(?:different|chang\w*|updat\w*|wrong|incorrect|alternat\w*|another|other|new|old|alag|galat|naya|nay[ai]"
+    r"|purana|d(?:oo|u)sr[aie]|badal\w*|not my)\b|अलग|गलत|ग़लत|नया|पुराना|दूसर|बदल|வேற|தவறு|தப்பு|புது|பழைய|மாற|மாத்த)"
+)
+_CONTACT_CHANGE_RE = re.compile(
+    rf"{_CHANGED}\S*\s+(?:\S+\s+){{0,3}}?{_NUMBER}|{_NUMBER}\S*\s+(?:\S+\s+){{0,4}}?{_CHANGED}"
+    r"|\b(?:call|contact|reach|ring)\s+(?:me\s+)?(?:(?:on|at)\s+)?(?:this\s+(?:\w+\s+)?number|\+?\d{6})"
+    r"|\bwhats\s?app\s+only\b|\b(?:only|sirf)\s+(?:for\s+|on\s+)?whats\s?app\b|\bwhats\s?app\s+(?:ke\s+liye\s+)?(?:hi|sirf)\b"
+    r"|\bi[s]{1,2}\s+number\s+(?:pe|par|pr)\b|इस\s+(?:नंबर|नम्बर)\s+(?:पर|पे)"
+    r"|\b(?:phone|mobile)\s+(?:and|aur|&)\s+whats\s?app\s+(?:are|is|dono)?\s*(?:different|alag)\b",
+    re.IGNORECASE,
+)
+_OTHER_NUMBER_RE = re.compile(
+    r"\b(?:order|tracking|awb|parcel|invoice|house|flat|door|plot|floor|street|gali|card|pin|seat|model)\s*(?:number|no)\b"
+    r"|(?:घर|मकान|फ्लैट|ऑर्डर|गली)\s*(?:का\s*)?(?:नंबर|नम्बर)|(?:வீட்டு|கதவு|ஆர்டர்)\s*(?:எண்|நம்பர்)",
+    re.IGNORECASE,
+)
+_ADDRESS_WORD_RE = re.compile(
+    r"\b(?:add?ress|pata|pat[ae]y?|house|home|ghar|flat|door|building|street|road|gali|area|place|location|landmark"
+    r"|pin\s?code|near|shifted|moved)\b|पत[ाे]|घर|मकान|फ्लैट|गली|पिन|முகவரி|வீடு|வீட்டு|தெரு|பின்கோடு",
+    re.IGNORECASE,
+)
 
 
 class Extraction(BaseModel):
@@ -224,6 +301,61 @@ def _confirms(text: str, action: ActionType) -> bool:
     if "?" in text or not _YES_RE.match(text) or _HOLD_RE.search(text):
         return False
     return bool(_RETURN_RE.search(text)) if action is ActionType.RTO else not _CANCEL_RE.search(text)
+
+
+def _is_closing(text: str) -> bool:
+    """Return True for a message with only thanks, a goodbye or "nothing else"."""
+    if "?" in text or not _CLOSING_RE.search(text):
+        return False
+    rest = _CLOSING_FILLER_RE.sub(" ", _CLOSING_RE.sub(" ", text))
+    return not re.search(r"\w", re.sub(_NO, " ", rest, flags=re.IGNORECASE))
+
+
+def _sounds_like_closing(text: str) -> bool:
+    """Return True for closing words with a few others, but nothing that refuses the parcel."""
+    rest = _CLOSING_RE.sub(" ", text)
+    refuses = any(pattern.search(rest) for pattern in (_HOLD_RE, _RETURN_RE, _REFUSING_RE))
+    return rest != text and len(text.split()) <= 8 and "?" not in text and not refuses
+
+
+def _rejects_return(text: str) -> Intent | None:
+    """After "return this parcel?": RESCHEDULE when they want it delivered, OTHER when they only say no."""
+    if "?" in text:
+        return None
+    rest = _KEEP_PARCEL_RE.sub(" ", text)
+    if _RETURN_RE.search(rest) or _NO_DELIVERY_RE.search(rest):
+        return None
+    if rest == text and _YES_RE.match(text):
+        rest = _YES_SEND_RE.sub(" ", rest)
+        text = rest
+    if _DELIVER_RE.search(rest):
+        return Intent.RESCHEDULE
+    return Intent.OTHER if rest != text or _is_closing(text) else None
+
+
+def _asks_for_delivery(text: str, found: dict[str, Any]) -> bool:
+    """Return True when they want the parcel, whatever the LLM called it: "my brother ordered it, deliver it".
+
+    A request to deliver or a full day and slot counts, unless they also refuse it or ask for a return.
+    """
+    rest = _KEEP_PARCEL_RE.sub(" ", text)
+    if _RETURN_RE.search(rest) or _NO_DELIVERY_RE.search(rest) or re.search(r"\bback\b", rest, re.IGNORECASE):
+        return False
+    return bool(_DELIVERY_REQUEST_RE.search(rest)) or {"date", "slot"} <= found.keys()
+
+
+def _mentions_contact_change(text: str) -> bool:
+    """Return True when they mention another phone number for us to use."""
+    return bool(_CONTACT_CHANGE_RE.search(text)) and not (
+        _OTHER_NUMBER_RE.search(text) or is_offer_request(text) or is_abusive(text)
+    )
+
+
+def _only_contact_change(text: str, intent: Intent) -> bool:
+    """Return True when the number may be all it is about. "My address and number are wrong" is about the address."""
+    if INTENT_ACTIONS[intent] is ActionType.ADDRESS_UPDATE:
+        return not _ADDRESS_WORD_RE.search(text)
+    return intent in (Intent.OTHER, Intent.STATUS_ENQUIRY, Intent.RESCHEDULE)
 
 
 def _script_language(text: str) -> Language | None:
@@ -340,7 +472,7 @@ async def load_state(state: AgentState, load: LoadFn | None = None) -> AgentStat
     saved = (await load(state["conversation_id"]) if load else None) or {}
     merged: dict[str, Any] = {
         "language": None, "intent": None, "entities": {}, "missing_fields": [], "outcome": None,
-        "status": "pending", "human_takeover": False, "opted_out": False,
+        "status": "pending", "human_takeover": False, "contact_change": False, "opted_out": False,
         "pending_action": None, "awaiting_confirmation": False,
     }
     merged |= {**saved, **state}
@@ -390,20 +522,51 @@ def _mask_history(state: AgentState, content: str) -> str:
     return mask_pii(content)
 
 
+def _closing_update(booked: Outcome | None) -> AgentState:
+    """End the chat politely. A completed action stays the outcome."""
+    return {
+        "intent": Intent.OTHER,
+        "outcome": booked or Outcome(action=ActionType.CLOSE_POLITELY, success=True),
+        "status": "resolved",
+        **NOTHING_PENDING,
+    }
+
+
+def _contact_change_update(state: AgentState, language: Language) -> AgentState:
+    """Hand the chat to a person, because the TMS cannot change a phone number. Nothing is written."""
+    return {
+        "intent": Intent.OTHER,
+        "language": language,
+        "outcome": None,
+        "status": "escalated",
+        "human_takeover": True,
+        "missing_fields": [],
+        **NOTHING_PENDING,
+    }
+
+
+def _is_handing_over(state: AgentState) -> bool:
+    """Return True when this turn passes the chat to a person without trying a TMS write."""
+    return state["human_takeover"] and state["status"] == "escalated" and state.get("outcome") is None
+
+
 def _plain_answer_update(state: AgentState, text: str) -> AgentState | None:
-    """Handle a bare yes or no without the LLM, which might repeat old details as new ones."""
+    """Handle a bare yes, no or thanks without the LLM, which might repeat old details or see a refusal."""
     answer, done = _plain_answer(text), state.get("outcome")
-    if answer is None:
-        return None
+    booked = bool(done and done.success and done.action in BRAND_GATED_ACTIONS)
     update: AgentState = {
         "language": _chosen_language(state) or _script_language(text) or state.get("language"),
         "outcome": None,
         "status": "in_progress",
     }
-    if state["awaiting_confirmation"]:
+    if state["awaiting_confirmation"] and answer is not None:
         # policy_check runs the pending action on a yes. A no drops it.
         return update if answer else {**update, **NOTHING_PENDING, "intent": Intent.OTHER}
-    if not done or state.get("missing_fields"):
+    if state["awaiting_confirmation"] or state.get("missing_fields"):
+        return None  # we still need an answer, so thanks alone does not end the chat
+    if _is_closing(text) or (booked and answer is not None and done.action is not ActionType.ADDRESS_UPDATE):
+        return {**update, **_closing_update(done if booked else None)}
+    if not done or answer is None:
         return None
     if answer and done.action in (ActionType.NO_PROMISE, ActionType.ADDRESS_UPDATE):
         return {**update, "intent": Intent.RESCHEDULE}  # we offered a new delivery
@@ -459,10 +622,32 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
                 del found[field]
 
     unclear = intent in (Intent.OTHER, Intent.STATUS_ENQUIRY)
-    if (unclear or intent is Intent.REFUSAL) and is_offer_request(text):
+    returning = awaiting and (held := state.get("pending_action")) and held.action is ActionType.RTO
+    rejected = _rejects_return(text) if returning else None
+    closing = not awaiting and not found and (unclear or intent is Intent.REFUSAL) and _sounds_like_closing(text)
+    contact_change = _mentions_contact_change(text)
+    if contact_change and _only_contact_change(text, intent) and not (awaiting and _confirms(text, state["pending_action"].action)):
+        if not found and not _asks_for_delivery(text, found):
+            return _contact_change_update(state, _chosen_language(state) or _resolve_language(
+                text, language, state.get("language")
+            ))
+        if found.keys() <= {"date", "slot"}:
+            intent = Intent.RESCHEDULE  # they also said when to come, so book that
+    elif (unclear or intent is Intent.REFUSAL) and is_offer_request(text):
         intent = Intent.DISCOUNT_REQUEST
     elif (unclear or intent is Intent.REFUSAL) and is_abusive(text):
         intent = Intent.ABUSE
+    elif rejected and (unclear or intent in (Intent.REFUSAL, Intent.NOT_ORDERED)):
+        intent = rejected  # the return is dropped at once, never asked again
+    elif not returning and intent in (Intent.REFUSAL, Intent.NOT_ORDERED) and _asks_for_delivery(text, found):
+        intent = Intent.RESCHEDULE  # a return cannot be undone, so a wrong label must not start one
+    elif (
+        len(history) == 1 and asks_what_happened(history[0]["content"]) and not found.get("address_line1")
+        and (intent is Intent.OTHER or intent is Intent.STATUS_ENQUIRY and "?" not in text)
+    ):
+        intent = Intent.RESCHEDULE  # "I was in a meeting": they explained the missed call, so ask when to come
+    elif closing:
+        intent = pending or Intent.OTHER
     elif unclear and not pending and found.get("address_line1"):
         intent = Intent.ADDRESS_CORRECTION  # "I live at ..." without saying that the address is wrong
     elif awaiting and unclear:
@@ -475,6 +660,7 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
     if INTENT_ACTIONS[intent] is ActionType.ADDRESS_UPDATE and found and found.keys() <= {"date", "slot"}:
         intent = Intent.RESCHEDULE  # only a delivery time was given, so the address is not written again
     merged = state["entities"].model_copy(update=found)
+    booked = done and done.success and done.action in BRAND_GATED_ACTIONS
 
     # "Change it again" after a completed action needs new details, not a repeat of the old ones.
     if done and done.action is INTENT_ACTIONS[intent] and not found:
@@ -486,6 +672,11 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
         "entities": merged,
         "outcome": None,
         "status": "in_progress",
+        # Someone who refuses the parcel needs no call, so there is nothing to update.
+        "contact_change": state["contact_change"] or (
+            contact_change and intent not in (Intent.REFUSAL, Intent.NOT_ORDERED, Intent.OPT_OUT)
+        ),
+        **(_closing_update(done if booked else None) if closing and intent is Intent.OTHER else {}),
     }
 
 
@@ -497,10 +688,17 @@ def _shipment_city(state: AgentState, pincode: str | None) -> str | None:
     return state.get("known_city")
 
 
+def _is_signing_off(state: AgentState) -> bool:
+    """Return True when this turn only ends the chat. Every other turn is in progress at this point."""
+    return state["status"] == "resolved" and state.get("intent") is Intent.OTHER and not (
+        state.get("last_error") or state.get("proposed_action")
+    )
+
+
 def policy_check(state: AgentState) -> AgentState:
     """Map the intent to an action, validate it, and hold every TMS write until the customer confirms."""
     intent, entities = state.get("intent"), state["entities"]
-    if state.get("last_error") or intent is None:
+    if state.get("last_error") or intent is None or _is_signing_off(state) or _is_handing_over(state):
         return {}
 
     action = INTENT_ACTIONS[intent]
@@ -583,7 +781,7 @@ async def tool_call(state: AgentState, execute: ExecuteFn | None = None) -> Agen
     """Run the action in the TMS. Without `execute`, only record it (mock)."""
     proposed = state.get("proposed_action")
     if proposed is None:
-        return {"outcome": None}
+        return {} if _is_signing_off(state) else {"outcome": None}
     if proposed.action is ActionType.OPT_OUT:
         return _opt_out_update(state)
     if proposed.action not in BRAND_GATED_ACTIONS:
@@ -641,8 +839,15 @@ async def reply_generator(state: AgentState, llm: LLMCallable = openai_llm) -> A
         return {"messages": [*state["messages"], {"role": "assistant", "content": content}]}
     if state["awaiting_confirmation"] and (pending := state.get("pending_action")):
         # Fixed text, also after an LLM error: a later "yes" must always follow a read-back.
-        content = build_confirmation_message(language, pending, address_done=outcome is not None)
+        content = build_confirmation_message(
+            language, pending, address_done=outcome is not None, contact_change=state["contact_change"]
+        )
         return {"messages": [*state["messages"], {"role": "assistant", "content": content}]}
+    if _is_handing_over(state):
+        content = CONTACT_CHANGE_REPLIES[language]
+        return {"messages": [*state["messages"], {"role": "assistant", "content": content}]}
+    if _is_signing_off(state):
+        return {"messages": [*state["messages"], {"role": "assistant", "content": SIGN_OFF_REPLIES[language]}]}
     reply: Any = None
     if not error:
         prompt = build_reply_prompt(state["brand_config"], language, _reply_task(state))

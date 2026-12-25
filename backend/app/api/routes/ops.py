@@ -14,7 +14,7 @@ from app.core.config import Settings, get_settings
 from app.core.exceptions import DatabaseUnavailableError, ResourceNotFoundError
 from app.integrations.tms.client import TMSClient
 from app.services.chat import load_brand_config
-from app.services.operations import compute_metrics, sync_ndr_events
+from app.services.operations import compute_metrics, sync_all_ndrs, sync_ndr_events
 
 router = APIRouter(tags=["Operations"])
 
@@ -43,16 +43,22 @@ async def sync_ndr(
     scope: Scope,
     database: Database,
     tms_client: Annotated[TMSClient, Depends(get_tms_client)],
-    status: Literal["open", "closed"] = "open",
-    page: Annotated[int, Query(ge=1)] = 1,
+    status: Literal["open", "closed"] | None = None,
+    page: Annotated[int | None, Query(ge=1)] = None,
     per_page: Annotated[int, Query(ge=1, le=100)] = 50,
-    max_pages: Annotated[int, Query(ge=1, le=20)] = 5,
+    max_pages: Annotated[int | None, Query(ge=1, le=100)] = None,
 ) -> dict[str, Any]:
-    """Import up to `max_pages` pages. If `next_page` is not null, call again with `page` set to it."""
+    """Import what is new, open and closed. `tms_open` and `tms_closed` are the TMS counts.
+
+    With a brand or tenant scope, or with `status`, `page` or `max_pages`, it reads the pages of one
+    status from `page` on instead. If `next_page` is not null, call again with `page` set to it.
+    """
     try:
+        if not scope.query and status is page is max_pages is None:
+            return await sync_all_ndrs(database, tms_client)
         return await sync_ndr_events(
             database, tms_client, scope=scope.query,
-            status=status, page=page, per_page=per_page, max_pages=max_pages,
+            status=status or "open", page=page or 1, per_page=per_page, max_pages=max_pages,
         )
     except PyMongoError as exc:
         raise DatabaseUnavailableError(f"Failed to save NDR events: {type(exc).__name__}") from exc

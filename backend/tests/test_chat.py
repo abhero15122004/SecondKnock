@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from app.agent.schemas import ActionType
 from app.api.dependencies import get_db
 from app.api.routes.chat import get_tms_client
 from app.core.exceptions import AppError, ResourceNotFoundError
@@ -248,11 +249,122 @@ async def test_reminder_only_when_an_answer_is_expected(chat) -> None:
     await resolved.say("tomorrow evening", **RESCHEDULE)
     assert reminders(resolved) == ["scheduled"]  # we are waiting for a yes
     await resolved.say("yes")
+    await resolved.say("theeke thank u", intent="refusal")  # the chat stays closed, with no new reminder
+    assert resolved.db["conversations"].docs[0]["status"] == "resolved"
+    assert resolved.db["shipments"].docs[0]["status"] == "resolved"
     await stopped.say("STOP")
     escalated.tms.schedule_reattempt.side_effect = TMSTimeoutError("x")
     await escalated.confirm()
     assert [reminders(c) for c in (resolved, stopped, escalated)] == [["cancelled"], [], ["cancelled"]]
     assert stopped.db["shipments"].docs[0]["opted_out"]
+
+
+@pytest.mark.asyncio
+async def test_phone_change_waits_for_a_person_until_released(chat) -> None:
+    await chat.say("my phone and whatsapp number are different", "address_correction")
+    assert chat.conversation["needs_human"] and chat.conversation["human_takeover"]
+    assert (chat.conversation["status"], chat.db["shipments"].docs[0]["status"]) == ("escalated", "escalated")
+    assert reminders(chat) == [] and chat.writes == []
+
+    await service.set_takeover(chat.db, "A1", False)
+    resumed = await chat.say("tomorrow evening", **RESCHEDULE)
+    assert resumed["awaiting_confirmation"] and not resumed["human_takeover"]
+
+
+@pytest.mark.asyncio
+async def test_booking_with_another_number_is_flagged_until_a_person_handled_it(chat) -> None:
+    await chat.say("tomorrow evening, use a different number", **RESCHEDULE)
+    assert chat.conversation["needs_human"] and not chat.conversation["human_takeover"]
+    booked = await chat.say("yes")
+    assert booked["status"] == "resolved" and chat.writes == ["schedule_reattempt"]
+    await chat.say("thank you")
+    assert chat.conversation["needs_human"] and chat.conversation["status"] == "resolved"
+
+    await service.set_takeover(chat.db, "A1", True)
+    await service.set_takeover(chat.db, "A1", False)
+    await chat.say("thank you")
+    assert not chat.conversation["needs_human"] and not chat.conversation["contact_change"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "online", "slot"),
+    [
+        ("en", "pay online with a payment link", "a day and time"),
+        ("hi", "पेमेंट लिंक से ऑनलाइन", "दिन और समय"),
+        ("hinglish", "payment link se online", "din aur time"),
+        ("ta", "கட்டண இணைப்பு மூலம் ஆன்லைனில்", "நாள் மற்றும் நேரத்தை"),
+    ],
+)
+async def test_cod_not_ready_opening_offers_online_payment_or_a_new_slot(chat, language, online, slot) -> None:
+    chat.db["shipments"].docs[0] |= {
+        "reason_code": "COD_NOT_READY", "preferred_language": language, "payment_mode": "COD", "cod_amount": 1249
+    }
+    assert await service.start_outreach(chat.db, chat.tms, "A1")
+    content = chat.db["messages"].docs[0]["content"]
+    for part in (online, slot, "₹1,249", "STOP"):
+        assert part in content
+
+
+@pytest.mark.asyncio
+async def test_cod_opening_offers_no_online_payment_when_the_brand_does_not_allow_it(chat) -> None:
+    chat.db["shipments"].docs[0] |= {"reason_code": "COD_NOT_READY", "brand_id": "B1"}
+    chat.db["brands"].docs.append({"brand_id": "B1", "name": "Acme", "allowed_actions": ["reattempt"]})
+    assert await service.start_outreach(chat.db, chat.tms, "A1")
+    content = chat.db["messages"].docs[0]["content"]
+    assert "online" not in content.casefold() and "day and time" in content
+
+
+async def _open_unreachable(chat, language: str = "en") -> str:
+    chat.db["shipments"].docs[0] |= {"reason_code": "CUSTOMER_NOT_REACHABLE", "preferred_language": language}
+    assert await service.start_outreach(chat.db, chat.tms, "A1")
+    return chat.db["messages"].docs[0]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("language", "tried", "number"),
+    [
+        ("en", "tried to call and message you", "phone number has changed"),
+        ("hi", "कॉल और मैसेज किया", "फ़ोन नंबर बदल गया"),
+        ("hinglish", "call aur message kiya", "phone number badal gaya"),
+        ("ta", "அழைத்தோம், செய்தியும் அனுப்பினோம்", "தொலைபேசி எண் மாறியிருந்தால்"),
+    ],
+)
+async def test_unreachable_opening_is_about_the_phone(chat, language, tried, number) -> None:
+    content = await _open_unreachable(chat, language)
+    assert tried in content and number in content and "STOP" in content
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["other", "status_enquiry"])
+@pytest.mark.parametrize("text", ["Sorry, I was in a meeting", "My phone was switched off", "My number is the same"])
+async def test_explained_missed_call_leads_to_a_slot(chat, text, intent) -> None:
+    await _open_unreachable(chat)
+    asked = await chat.say(text, intent)
+    assert asked["missing_fields"] == ["date", "slot"] and not asked["human_takeover"]
+    assert (await chat.confirm())["status"] == "resolved" and chat.writes == ["schedule_reattempt"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["My number has changed", "Yes, my phone number is different now", "I have a new number"])
+async def test_changed_number_after_a_missed_call_goes_to_a_person(chat, text) -> None:
+    await _open_unreachable(chat)
+    assert (await chat.say(text))["human_takeover"] and chat.conversation["needs_human"]
+
+
+@pytest.mark.asyncio
+async def test_other_answers_to_a_missed_call_keep_their_meaning(chat) -> None:
+    await _open_unreachable(chat)
+    assert (await chat.say("I don't want it", "refusal"))["pending_action"].action is ActionType.RTO
+
+    moved = Chat()
+    await _open_unreachable(moved)
+    assert (await moved.say("I moved to a new house", "address_correction"))["missing_fields"][0] == "address_line1"
+
+    asking = Chat()
+    await _open_unreachable(asking)
+    assert (await asking.say("Which parcel is this?", "status_enquiry"))["missing_fields"] == []
 
 
 @pytest.mark.asyncio
@@ -371,3 +483,96 @@ async def test_background_failure_logs_type_only(chat, monkeypatch, caplog) -> N
     monkeypatch.setattr(service, "run_agent_turn", AsyncMock(side_effect=ValueError("9876543210")))
     await service.run_agent_turn_in_background(chat.db, AsyncMock(spec=TMSClient), "A1")
     assert "agent turn failed: ValueError" in caplog.text and "9876543210" not in caplog.text
+
+
+# --- POST /api/chat/{awb}/start ----------------------------------------------
+
+UNAVAILABLE = {
+    "en": ("courier came to deliver it but you were not available", "from today to 3 days ahead, except Sunday", "morning, afternoon or evening"),
+    "hi": ("कूरियर डिलीवरी के लिए आया था", "3 दिन के अंदर का कोई भी दिन चुनें, रविवार को छोड़कर", "सुबह, दोपहर या शाम"),
+    "hinglish": ("courier delivery ke liye aaya tha", "3 din ke andar ka koi bhi din chunein, Sunday chhodkar", "subah, dopahar ya shaam"),
+    "ta": ("கூரியர் டெலிவரி செய்ய வந்தார்", "3 நாட்களுக்குள் ஒரு நாளைத் தேர்வு செய்யவும், ஞாயிறு தவிர", "காலை, மதியம் அல்லது மாலை"),
+}
+
+
+async def _start(api, awb: str = "A1") -> list[dict]:
+    response = await api.post(f"/api/chat/{awb}/start")
+    assert response.status_code == 200
+    return response.json()["messages"]
+
+
+def _new_ndr(unseen, status: str = "open", language: str = "en", **shipment) -> None:
+    """A shipment and its NDR as the TMS returns them, not synced yet."""
+    unseen.tms.get_shipment.return_value = {
+        "awb": "A1", "brand": "Acme Shoes", "status": "NDR", "payment_mode": "COD", "cod_amount": 399, **shipment
+    }
+    unseen.tms.fetch_ndr_events.return_value = {
+        "data": [{"ndr_id": "N1", "awb": "A1", "status": status, "reason_code": "CUSTOMER_UNAVAILABLE",
+                  "customer": {"name": "Ravi", "preferred_language": language}}],
+        "next_page": None,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("synced", [True, False])
+@pytest.mark.parametrize("language", list(UNAVAILABLE))
+async def test_start_for_an_unavailable_customer(api, unseen, language, synced) -> None:
+    _new_ndr(unseen, language=language)
+    if synced:
+        unseen.db["shipments"].docs.append({
+            "awb": "A1", "status": "pending", "reason_code": "CUSTOMER_UNAVAILABLE", "preferred_language": language
+        })
+    [message] = await _start(api)
+    for part in (*UNAVAILABLE[language], "STOP"):
+        assert part in message["content"]
+    assert unseen.db["shipments"].docs[0]["status"] == "pending"
+    assert await _start(api) == [message]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["DOG_AT_THE_GATE", None])
+async def test_start_for_an_unknown_reason_asks_for_a_slot(api, unseen, reason) -> None:
+    unseen.db["shipments"].docs.append({"awb": "A1", "status": "pending", "reason_code": reason})
+    [message] = await _start(api)
+    for part in ("We could not deliver it.", "day and time", "except Sunday", "STOP"):
+        assert part in message["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("synced", [True, False])
+async def test_start_of_a_handled_delivery_says_so_and_asks_nothing(api, unseen, synced) -> None:
+    day = (datetime.now(timezone.utc) + timedelta(days=2)).date()
+    _new_ndr(unseen, "closed", next_attempt={"date": day.isoformat(), "slot": "evening"})
+    if synced:
+        unseen.db["shipments"].docs.append({"awb": "A1", "status": "resolved"})
+    [message] = await _start(api)
+    assert f"already booked for {day:%d-%m-%Y}, evening" in message["content"] and "STOP" in message["content"]
+    assert "When should we" not in message["content"] and reminders(unseen) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attempt", [None, {"date": "2020-01-01", "slot": "evening"}])
+async def test_start_of_a_handled_delivery_without_a_booking(api, unseen, attempt) -> None:
+    unseen.db["shipments"].docs.append({"awb": "A1", "status": "resolved"})
+    unseen.tms.get_shipment.return_value = {"awb": "A1", "status": "RTO_CONFIRMED", "next_attempt": attempt}
+    [message] = await _start(api)
+    assert "already been taken care of" in message["content"]
+
+
+@pytest.mark.asyncio
+async def test_automatic_outreach_leaves_a_handled_delivery_alone(unseen) -> None:
+    unseen.db["shipments"].docs.append({"awb": "A1", "status": "resolved"})
+    assert not await service.start_outreach(unseen.db, unseen.tms, "A1")
+    assert unseen.db["messages"].docs == []
+
+
+@pytest.mark.asyncio
+async def test_cleared_chat_starts_fresh_but_keeps_a_stop(api, unseen) -> None:
+    for awb in ("A1", "A2"):
+        unseen.db["shipments"].docs.append({"awb": awb, "status": "pending", "reason_code": "CUSTOMER_UNAVAILABLE"})
+        old = {"messages": [{"role": "customer", "content": "old"}] * 4, "status": "resolved", "opted_out": awb == "A2"}
+        unseen.db["agent_states"].docs.append({"_id": f"conv-{awb}", "state_snapshot": old})
+    [message] = await _start(api)
+    saved = unseen.db["agent_states"].docs[0]["state_snapshot"]
+    assert [m["content"] for m in saved["messages"]] == [message["content"]] and "status" not in saved
+    assert await _start(api, "A2") == []

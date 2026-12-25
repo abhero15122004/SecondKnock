@@ -22,6 +22,7 @@ class ConversationDocument(MongoDocument):
     status: str = "open"
     human_takeover: bool = False
     needs_human: bool = False
+    contact_change: bool = False
     opted_out: bool = False
     metadata: Dict[str, Any] = Field(default_factory=dict)
 

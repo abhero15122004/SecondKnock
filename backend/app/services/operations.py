@@ -1,5 +1,6 @@
 """Operations desk services: NDR sync from the TMS and dashboard metrics."""
 
+import asyncio
 import hashlib
 import json
 import re
@@ -72,10 +73,13 @@ def read_tms_fields(record: dict[str, Any]) -> dict[str, Any]:
     return fields | {name: value for name, value in found.items() if value}
 
 
-async def save_event(database: AsyncDatabase, event: dict[str, Any], *, outreach: bool = False) -> bool:
+async def save_event(
+    database: AsyncDatabase, event: dict[str, Any], *, outreach: bool = False, closed: bool = False
+) -> bool:
     """Upsert one event and its shipment. Returns True when the event is new.
 
     `outreach` marks a new event for the poller, which then writes to the customer.
+    `closed` is for an event the TMS has closed: it never reopens a shipment.
     """
     fields = read_tms_fields(event)
     now, awb, event_id = datetime.now(timezone.utc), str(event["awb"]).strip(), _event_id(event)
@@ -86,6 +90,7 @@ async def save_event(database: AsyncDatabase, event: dict[str, Any], *, outreach
                 **{name: fields[name] for name in _EVENT_FIELDS if name in fields},
                 "awb": awb,
                 "source": "tms_poll",
+                "tms_status": "closed" if closed else "open",
                 "raw_payload": safe_metadata(event),  # names, phones and addresses are masked
                 "updated_at": now,
             },
@@ -96,7 +101,7 @@ async def save_event(database: AsyncDatabase, event: dict[str, Any], *, outreach
         upsert=True,
     )
     is_new = saved.upserted_id is not None
-    await save_shipment(database, awb, fields, reopen=is_new)
+    await save_shipment(database, awb, fields, reopen=is_new and not closed, closed=closed)
     if is_new:
         await record_stage(
             database,
@@ -109,9 +114,12 @@ async def save_event(database: AsyncDatabase, event: dict[str, Any], *, outreach
 
 
 async def save_shipment(
-    database: AsyncDatabase, awb: str, fields: dict[str, Any], *, reopen: bool
+    database: AsyncDatabase, awb: str, fields: dict[str, Any], *, reopen: bool, closed: bool = False
 ) -> None:
-    """Upsert a shipment from `read_tms_fields`. `reopen` makes a resolved one pending again."""
+    """Upsert a shipment from `read_tms_fields`. `reopen` makes a resolved one pending again.
+
+    With `closed`, a shipment we did not know starts as resolved.
+    """
     now = datetime.now(timezone.utc)
     changes = {name: fields[name] for name in (*_SHIPMENT_FIELDS, "customer_key") if name in fields}
     defaults: dict[str, Any] = {"opted_out": False, "created_at": now}
@@ -119,7 +127,7 @@ async def save_shipment(
     if reopen and (current or {}).get("status") == "resolved":
         changes["status"] = "pending"
     else:
-        defaults["status"] = "pending"
+        defaults["status"] = "resolved" if closed else "pending"
     await database["shipments"].update_one(
         {"awb": awb},
         {
@@ -134,6 +142,41 @@ async def save_shipment(
         await record_opt_out(database, key, awb)
 
 
+async def _save_page(
+    database: AsyncDatabase,
+    events: list[Any],
+    counts: Counter[str],
+    *,
+    scope: dict[str, str],
+    outreach: bool = False,
+    closed: bool = False,
+) -> None:
+    """Save one page. Shipments are saved in parallel, and events of the same shipment in order."""
+    by_awb: dict[str, list[dict[str, Any]]] = {}
+    for event in events:
+        counts["fetched"] += 1
+        if not isinstance(event, dict) or not (awb := str(event.get("awb") or "").strip()):
+            counts["invalid"] += 1
+        elif any(read_tms_fields(event).get(name) != value for name, value in scope.items()):
+            counts["out_of_scope"] += 1
+        else:
+            by_awb.setdefault(awb, []).append(event)
+
+    async def save(group: list[dict[str, Any]]) -> None:
+        for event in group:
+            is_new = await save_event(database, event, outreach=outreach, closed=closed)
+            counts["created" if is_new else "updated"] += 1
+
+    await asyncio.gather(*(save(group) for group in by_awb.values()))
+
+
+_COUNTS = ("fetched", "created", "updated", "invalid", "out_of_scope")
+
+
+def _summary(counts: Counter[str], next_page: int | None) -> dict[str, Any]:
+    return {**{name: counts[name] for name in _COUNTS}, "next_page": next_page}
+
+
 async def sync_ndr_events(
     database: AsyncDatabase,
     tms_client: TMSClient,
@@ -142,28 +185,76 @@ async def sync_ndr_events(
     status: str = "open",
     page: int = 1,
     per_page: int = 50,
-    max_pages: int = 5,
+    max_pages: int | None = None,
     outreach: bool = False,
 ) -> dict[str, Any]:
-    """Import NDR events page by page. `next_page` is set when more pages remain."""
+    """Import NDR events page by page, up to `max_pages` or all of them. `next_page` is set when pages remain."""
     counts: Counter[str] = Counter()
     next_page: int | None = page
-    for _ in range(max_pages):
+    pages = 0
+    while next_page is not None and (max_pages is None or pages < max_pages):
+        pages += 1
         body = await tms_client.fetch_ndr_events(status=status, page=next_page, per_page=per_page)
         events, following = TMSClient.read_page(body)
-        for event in events:
-            counts["fetched"] += 1
-            if not isinstance(event, dict) or not str(event.get("awb") or "").strip():
-                counts["invalid"] += 1
-            elif any(read_tms_fields(event).get(name) != value for name, value in scope.items()):
-                counts["out_of_scope"] += 1
-            else:
-                counts["created" if await save_event(database, event, outreach=outreach) else "updated"] += 1
+        await _save_page(database, events, counts, scope=scope, outreach=outreach, closed=status == "closed")
         next_page = following if following is None or following > next_page else None
-        if next_page is None:
+    return _summary(counts, next_page)
+
+
+async def sync_all_ndrs(database: AsyncDatabase, tms_client: TMSClient) -> dict[str, Any]:
+    """Make the stored NDRs match the TMS, open and closed, with as few requests as possible.
+
+    The TMS gives 50 records a page and about 30 requests a minute, so reading everything takes a
+    minute. It adds new records at the end, so this reads backwards from the last page and stops
+    once we hold as many open NDRs as the TMS counts. Backwards also means that an NDR closed
+    meanwhile, which moves later records one place forward, cannot make us skip one.
+    """
+    stored, counts = database["ndr_events"], Counter()
+    seen: set[str] = set()
+
+    async def read(page: int) -> tuple[int | None, int | None]:
+        body = await tms_client.fetch_ndr_events(status="open", page=page, per_page=50)
+        events, following = TMSClient.read_page(body)
+        await _save_page(database, events, counts, scope={})
+        seen.update(_event_id(event) for event in events if isinstance(event, dict))
+        total, size = body.get("total"), body.get("per_page")
+        last = -(-total // size) if type(total) is int and type(size) is int and size > 0 else None
+        return (total if last is not None else None), (last if last is not None else following)
+
+    async def holds(total: int) -> bool:
+        return await stored.count_documents({"tms_status": "open"}) == total
+
+    async def read_closed() -> int:
+        result = await sync_ndr_events(database, tms_client, scope={}, status="closed")
+        counts.update({name: result[name] for name in _COUNTS})
+        return result["fetched"]
+
+    closed = await read_closed()
+    total, last = await read(1)
+    if total is None:  # no count to compare with, so read every page
+        rest = await sync_ndr_events(database, tms_client, scope={}, page=last) if last else {}
+        counts.update({name: rest[name] for name in _COUNTS if name in rest})
+        return {**_summary(counts, rest.get("next_page")), "tms_open": None, "tms_closed": None, "missing": None}
+
+    before = total
+    for page in range(last or 0, 1, -1):
+        total = (await read(page))[0] or total
+        if total == before and await holds(total):  # a count that moved could match by chance
             break
-    names = ("fetched", "created", "updated", "invalid", "out_of_scope")
-    return {**{name: counts[name] for name in names}, "next_page": next_page}
+    else:
+        if total < before:  # some were closed meanwhile: read those, and what moved up to page 1
+            closed = await read_closed()
+            total = (await read(1))[0] or total
+        # Every page was read. An open NDR that was in none of them has left the TMS list.
+        for event in await stored.find({"tms_status": "open"}, {"ndr_event_id": 1}).to_list(length=None):
+            if event["ndr_event_id"] not in seen:
+                await stored.update_one({"ndr_event_id": event["ndr_event_id"]}, {"$set": {"tms_status": "gone"}})
+    return {
+        **_summary(counts, None),
+        "tms_open": total,
+        "tms_closed": closed,
+        "missing": max(0, total - await stored.count_documents({"tms_status": "open"})),
+    }
 
 
 # --- Metrics -----------------------------------------------------------------

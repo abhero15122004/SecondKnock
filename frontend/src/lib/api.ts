@@ -169,6 +169,11 @@ export interface SyncResult {
   invalid: number;
   out_of_scope: number;
   next_page: number | null;
+  /** Counts in the TMS. Null or absent when only part of the list was read. */
+  tms_open?: number | null;
+  tms_closed?: number | null;
+  /** Open NDRs in the TMS that are not stored yet. */
+  missing?: number | null;
 }
 
 export interface CountItem {
@@ -284,11 +289,10 @@ export async function fetchChatHistory(awb: string, token?: string): Promise<Cha
 
 // --- Operations --------------------------------------------------------------
 
-/** Import NDR events. If next_page is set, call again with it. */
-export async function syncNdrEvents(page = 1, brandId?: string): Promise<SyncResult> {
+/** Import all NDRs of every brand, open and closed. Reads only what is new when it can. */
+export async function syncNdrEvents(): Promise<SyncResult> {
   const { data } = await apiClient.post<SyncResult>("/api/ops/sync-ndr", null, {
-    params: { page, brand_id: brandId || undefined },
-    timeout: 180000, // the backend waits when the TMS limits its rate
+    timeout: 180000, // the first sync reads 40 pages at 28 requests a minute
   });
   return data;
 }
@@ -320,6 +324,11 @@ export async function sendOperatorReply(
 ): Promise<{ message_id: string }> {
   const { data } = await apiClient.post(`/api/shipments/${pathPart(awb)}/reply`, { content });
   return data;
+}
+
+/** Reason codes in use, most common first. New codes from the TMS show up by themselves. */
+export function reasonCodes(metrics: Metrics | null | undefined): string[] {
+  return (metrics?.ndr_reasons ?? []).map(({ name }) => name).filter((name) => name !== "unknown");
 }
 
 export async function fetchMetrics(brandId?: string): Promise<Metrics> {

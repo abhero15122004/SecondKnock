@@ -14,7 +14,7 @@ import {
 import { CountBarChart, LanguagePieChart } from "../components/MetricCharts";
 import { ShipmentTable } from "../components/ShipmentTable";
 import { Banner, buttonClass, Card, inputClass, Loading, primaryButtonClass } from "../components/ui";
-import { fetchMetrics, getErrorMessage, syncNdrEvents, type SyncResult } from "../lib/api";
+import { fetchMetrics, getErrorMessage, reasonCodes, syncNdrEvents, type SyncResult } from "../lib/api";
 import { formatClock, formatInr, formatMinutes } from "../lib/format";
 import { useApi } from "../lib/useApi";
 
@@ -45,11 +45,12 @@ export function DashboardPage() {
     setSyncResult(null);
   };
 
-  const sync = async (page = 1) => {
+  const sync = async () => {
     setSyncing(true);
+    setSyncResult(null);
     setSyncError(null);
     try {
-      setSyncResult(await syncNdrEvents(page, brandId));
+      setSyncResult(await syncNdrEvents());
     } catch (error) {
       setSyncError(getErrorMessage(error));
     } finally {
@@ -60,7 +61,6 @@ export function DashboardPage() {
 
   const data = metrics.data;
   const share = (count: number) => (data?.total_ndrs ? `${Math.round((100 * count) / data.total_ndrs)}%` : "0%");
-  const nextPage = syncResult?.next_page;
 
   return (
     <div className="space-y-6">
@@ -90,27 +90,28 @@ export function DashboardPage() {
           </button>
           <button type="button" className={primaryButtonClass} disabled={syncing} onClick={() => void sync()}>
             <Download className={`h-4 w-4 ${syncing ? "animate-pulse" : ""}`} />
-            {syncing ? "Syncing..." : "Sync TMS NDRs"}
+            {syncing ? "Syncing all NDRs..." : "Sync TMS NDRs"}
           </button>
         </div>
       </div>
 
+      {syncing && (
+        <Banner tone="info">
+          Syncing all NDRs from the TMS. The first sync takes about a minute, later ones a few seconds. The numbers
+          below are complete when this message is gone.
+        </Banner>
+      )}
       {syncError && <Banner tone="error">{syncError}</Banner>}
       {syncResult && !syncError && (
-        <Banner tone="ok">
-          {syncResult.fetched} events read: {syncResult.created} new, {syncResult.updated} already known
+        <Banner tone={syncResult.missing ? "warn" : "ok"}>
+          {syncResult.tms_open == null
+            ? `${syncResult.fetched} NDRs read`
+            : syncResult.missing
+              ? `${syncResult.missing} of ${syncResult.tms_open} open NDRs are still missing, please sync again`
+              : `All ${syncResult.tms_open + (syncResult.tms_closed ?? 0)} TMS NDRs are loaded (${syncResult.tms_open} open, ${syncResult.tms_closed} closed)`}
+          : {syncResult.created} new
           {syncResult.invalid > 0 && `, ${syncResult.invalid} without an AWB`}
           {syncResult.out_of_scope > 0 && `, ${syncResult.out_of_scope} from other brands`}.
-          {nextPage && (
-            <button
-              type="button"
-              className="ml-2 font-semibold underline disabled:opacity-50"
-              disabled={syncing}
-              onClick={() => void sync(nextPage)}
-            >
-              Load more from page {nextPage}
-            </button>
-          )}
         </Banner>
       )}
 
@@ -166,7 +167,7 @@ export function DashboardPage() {
         brandId={brandId}
         version={version}
         pollMs={REFRESH_MS}
-        reasons={data?.ndr_reasons.map((reason) => reason.name).filter((name) => name !== "unknown")}
+        reasons={reasonCodes(data)}
       />
     </div>
   );

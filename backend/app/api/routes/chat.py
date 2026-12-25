@@ -102,7 +102,7 @@ async def start_chat(
     try:
         if scope.query:
             await get_scoped_shipment(database, awb, scope)
-        if await start_outreach(database, tms_client, awb):
+        if await start_outreach(database, tms_client, awb, tell_handled=True):
             # In the background, because an unreachable Redis can take a while to fail.
             background.add_task(schedule_outreach_reminder, database, awb)
         return ChatHistory.model_validate(await get_history(database, awb))

@@ -1,0 +1,16 @@
+server {
+    listen ${PORT};
+    root /usr/share/nginx/html;
+
+    # File names in assets/ change with every build, so browsers may keep them.
+    location /assets/ {
+        expires 1y;
+        try_files $uri =404;
+    }
+
+    # Pages such as /ops and /chat/<AWB> are drawn by the app in index.html.
+    location / {
+        add_header Cache-Control "no-cache";
+        try_files $uri /index.html;
+    }
+}

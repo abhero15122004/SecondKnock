@@ -6,8 +6,8 @@ import pytest
 
 from app.agent.graph import compile_agent_graph
 from app.agent.nodes import Extraction
-from app.agent.prompts import FALLBACK_REPLIES, OPT_OUT_REPLIES
-from app.agent.schemas import ActionType, BrandConfig, Language
+from app.agent.prompts import CONTACT_CHANGE_REPLIES, FALLBACK_REPLIES, OPT_OUT_REPLIES, SIGN_OFF_REPLIES
+from app.agent.schemas import ActionType, BrandConfig, Intent, Language
 
 BRAND = BrandConfig(
     brand_id="B1", name="Acme", tone="warm", allowed_actions=list(ActionType), languages=list(Language)
@@ -229,7 +229,7 @@ async def test_no_drops_the_pending_action(no: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["yes, I want it", "ok but don't return it", "yes?", "What is the cricket score?"])
+@pytest.mark.parametrize("text", ["yes?", "What is the cricket score?", "ok wait"])
 async def test_return_needs_a_clear_yes(text: str) -> None:
     chat = Conversation()
     await chat.say("Take it back", intent="refusal")
@@ -336,3 +336,254 @@ async def test_abuse_closes_without_a_return(text: str, language: str, intent: s
     closed = await chat.say(text, language, intent)
     assert closed["outcome"].action is ActionType.CLOSE_POLITELY and closed["status"] == "resolved"
     assert not closed["awaiting_confirmation"] and chat.writes == []
+
+
+# --- Thanks, closings and rejected returns -----------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["refusal", "other"])  # the LLM has mistaken these for a refusal
+async def test_closing_words_never_start_a_return(intent: str) -> None:
+    chat = Conversation()
+    for text in ("theeke thank u", "nothing else bas ho gaya"):
+        closed = await chat.say(text, "hinglish", intent)
+        assert closed["pending_action"] is None and not closed["awaiting_confirmation"]
+        assert closed["outcome"].action is ActionType.CLOSE_POLITELY and closed["status"] == "resolved"
+        assert closed["messages"][-1]["content"] in SIGN_OFF_REPLIES.values()
+    assert chat.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "language"),
+    [
+        ("Nahi nahi deliver kijiye", "hinglish"), ("no, deliver it", "en"), ("yes, I want it", "en"),
+        ("wapas mat karo, bhej do", "hinglish"), ("नहीं नहीं, डिलीवर कर दीजिए", "hi"),
+    ],
+)
+@pytest.mark.parametrize("intent", ["refusal", "not_ordered", "other", "reschedule"])
+async def test_rejected_return_asks_for_a_delivery_slot(text: str, language: str, intent: str) -> None:
+    chat = Conversation()
+    assert (await chat.say("theek nahi hai", "hinglish", "refusal"))["awaiting_confirmation"]
+    rejected = await chat.say(text, language, intent)
+    assert rejected["pending_action"] is None and not rejected["awaiting_confirmation"]
+    assert rejected["intent"] is Intent.RESCHEDULE and rejected["missing_fields"] == ["date", "slot"]
+    assert "Ask only for: date, slot" in chat.reply_prompt
+
+    await chat.say("kal shaam", "hinglish", day_offset=1, slot="evening")
+    await chat.say("haan")
+    assert _written(chat) == [ActionType.REATTEMPT]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["kuch mat badalna", "ok but don't return it", "nothing else, bas ho gaya"])
+async def test_return_is_dropped_without_asking_again(text: str) -> None:
+    chat = Conversation()
+    await chat.say("Take it back", intent="refusal")
+    dropped = await chat.say(text, intent="refusal")
+    assert dropped["pending_action"] is None and not dropped["awaiting_confirmation"]
+    await chat.say("ok")
+    assert chat.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    ["no, return it", "nahi, wapas bhej do", "nahi chahiye", "don't deliver it", "deliver mat karo", "delivery nahi chahiye",
+     "no no, I don't want it, send it back", "I did not order return it", "haan bhej do", "don't want it return it"],
+)
+async def test_a_repeated_refusal_keeps_the_return(text: str) -> None:
+    chat = Conversation()
+    await chat.say("Take it back", intent="refusal")
+    kept = await chat.say(text, intent="refusal")
+    assert kept["pending_action"].action is ActionType.RTO and chat.writes == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["theeke thank u", "nothing else bas ho gaya", "ok bye", "ok", "धन्यवाद", "நன்றி", "no, that's all"])
+async def test_closing_after_a_booking_stays_resolved(text: str) -> None:
+    chat = Conversation()
+    await chat.say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    booked = await chat.say("yes")
+    assert booked["status"] == "resolved" and booked["outcome"].success
+    calls = len(chat.llm_calls)
+    closed = await chat.say(text, intent="refusal")
+    assert closed["status"] == "resolved" and closed["outcome"].action is ActionType.REATTEMPT
+    assert closed["messages"][-1]["content"] in SIGN_OFF_REPLIES.values()
+    assert _written(chat) == [ActionType.REATTEMPT] and len(chat.llm_calls) == calls
+
+
+@pytest.mark.asyncio
+async def test_customer_can_still_change_the_booking_after_thanks() -> None:
+    chat = Conversation()
+    await chat.say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    await chat.say("yes")
+    await chat.say("thank you")
+    changed = await chat.say("Please change my delivery date", intent="reschedule")
+    assert changed["status"] == "in_progress" and changed["missing_fields"] == ["date", "slot"]
+
+
+@pytest.mark.asyncio
+async def test_thanks_while_a_slot_is_missing_keeps_asking() -> None:
+    chat = Conversation()
+    await chat.say("tomorrow", intent="reschedule", day_offset=1)
+    asked = await chat.say("ok thank you", intent="refusal")
+    assert asked["missing_fields"] == ["slot"] and asked["status"] == "in_progress"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["thanks but I don't want it", "bas cancel kar do", "Thank you, take it back, not needed"])
+async def test_polite_refusal_is_still_a_refusal(text: str) -> None:
+    refused = await Conversation().say(text, intent="refusal")
+    assert refused["pending_action"].action is ActionType.RTO
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["not_ordered", "refusal"])  # wrong labels from the LLM
+@pytest.mark.parametrize(
+    ("text", "language", "entities"),
+    [
+        ("My brother ordered it, not me. Deliver it tomorrow evening", "en", {"day_offset": 1, "slot": "evening"}),
+        ("I did not order it, my brother did. Tomorrow evening is fine", "en", {"day_offset": 1, "slot": "evening"}),
+        ("Not me, my sister. Can you deliver it tomorrow?", "en", {"day_offset": 1}),
+        ("Maine nahi, bhai ne order kiya tha, bhej do", "hinglish", {}),
+        ("Maine nahi, bhai ne kiya tha, kal deliver kar dijiye", "hinglish", {"day_offset": 1}),
+        ("मैंने नहीं, भाई ने ऑर्डर किया था, डिलीवर कर दीजिए", "hi", {}),
+        ("நான் இல்லை, என் தம்பி ஆர்டர் செய்தான், டெலிவரி செய்யுங்கள்", "ta", {}),
+    ],
+)
+async def test_delivery_request_never_becomes_a_return(text: str, language: str, entities: dict, intent: str) -> None:
+    chat = Conversation()
+    asked = await chat.say(text, language, intent, **entities)
+    assert asked["intent"] is Intent.RESCHEDULE
+    assert not asked["pending_action"] or asked["pending_action"].action is ActionType.REATTEMPT
+    await chat.say("yes")
+    assert ActionType.RTO not in _written(chat)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "entities"),
+    [
+        ("I never ordered this", {}),
+        ("Why did you deliver it? I never ordered this", {}),
+        ("Your delivery boy came but I did not order anything", {}),
+        ("I didn't order it, don't deliver it tomorrow evening", {"day_offset": 1, "slot": "evening"}),
+        ("I don't want it, don't come tomorrow evening", {"day_offset": 1, "slot": "evening"}),
+        ("Nahi chahiye, kal shaam mat aana", {"day_offset": 1, "slot": "evening"}),
+        ("My brother ordered it but he does not want it, send it back tomorrow evening", {"day_offset": 1, "slot": "evening"}),
+        ("Maine order nahi kiya, wapas bhej do", {}),
+        ("I don't want it, tomorrow I am away", {"day_offset": 1}),
+    ],
+)
+@pytest.mark.parametrize("intent", ["not_ordered", "refusal"])
+async def test_real_refusal_still_asks_about_a_return(text: str, entities: dict, intent: str) -> None:
+    chat = Conversation()
+    refused = await chat.say(text, "en", intent, **entities)
+    assert refused["pending_action"].action is ActionType.RTO and chat.writes == []
+
+
+PHONE_CHANGES = [
+    ("my phone and whatsapp number are different", "en"),
+    ("Sorry my phone and whatsapp number are different this is my whatsapp number", "en"),
+    ("Please use my alternate number", "en"),
+    ("You have the wrong number", "en"),
+    ("Call this number", "en"),
+    ("This is a whatsapp only number", "en"),
+    ("Yeh number sirf WhatsApp ke liye hai", "hinglish"),
+    ("Please call me on 9876543210", "en"),
+    ("My phone number is different, I am not at home now", "en"),
+    ("Mera phone number alag hai, ye WhatsApp number hai", "hinglish"),
+    ("Mera number badal gaya hai", "hinglish"),
+    ("मेरा फोन नंबर अलग है", "hi"),
+    ("என் போன் நம்பர் வேற", "ta"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["other", "status_enquiry", "reschedule"])
+@pytest.mark.parametrize(("text", "language"), PHONE_CHANGES)
+async def test_phone_change_goes_to_a_person(text: str, language: str, intent: str) -> None:
+    chat = Conversation()
+    handed = await chat.say(text, language, intent)
+    assert handed["human_takeover"] and handed["status"] == "escalated"
+    assert handed["intent"] is Intent.OTHER and handed["missing_fields"] == []
+    assert handed["messages"][-1]["content"] == CONTACT_CHANGE_REPLIES[Language(language)]
+    assert chat.writes == [] and "9876543210" not in str(chat.llm_calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["address_correction", "landmark"])  # wrong labels from the LLM
+async def test_phone_change_is_never_an_address_correction(intent: str) -> None:
+    handed = await Conversation().say("my phone and whatsapp number are different", intent=intent)
+    assert handed["human_takeover"] and handed["status"] == "escalated"
+    assert handed["intent"] is not Intent.ADDRESS_CORRECTION and handed["pending_action"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["reschedule", "other", "address_correction"])
+async def test_delivery_time_with_a_phone_change_is_still_booked(intent: str) -> None:
+    chat = Conversation()
+    text = "deliver tomorrow evening, btw my call number is different"
+    asked = await chat.say(text, intent=intent, day_offset=1, slot="evening")
+    assert asked["awaiting_confirmation"] and not asked["human_takeover"] and asked["contact_change"]
+    assert "Our team will help update your contact number." in asked["messages"][-1]["content"]
+    done = await chat.say("yes")
+    assert done["contact_change"]
+    assert done["status"] == "resolved" and _written(chat) == [ActionType.REATTEMPT]
+
+
+@pytest.mark.asyncio
+async def test_phone_change_during_a_booking_writes_nothing_unless_confirmed() -> None:
+    chat = Conversation()
+    await chat.say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    handed = await chat.say("wait, my phone number is wrong", intent="other")
+    assert handed["human_takeover"] and handed["pending_action"] is None and chat.writes == []
+
+    chat = Conversation()
+    await chat.say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    booked = await chat.say("yes, call this number", intent="reschedule")
+    assert _written(chat) == [ActionType.REATTEMPT] and not booked["human_takeover"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "intent"),
+    [
+        ("My address and phone number are both wrong", "address_correction"),
+        ("My flat number is different, call my phone", "address_correction"),
+        ("Mera phone number aur pata dono galat hai", "address_correction"),
+        ("My phone was off yesterday", "other"),
+        ("When will my new phone arrive?", "status_enquiry"),
+        ("What is my order number? The old message is gone", "status_enquiry"),
+        ("Wrong number, I never ordered this", "not_ordered"),
+    ],
+)
+async def test_other_messages_are_not_taken_for_a_phone_change(text: str, intent: str) -> None:
+    result = await Conversation().say(text, intent=intent)
+    assert not result["human_takeover"] and result["intent"] is Intent(intent)
+    assert result["contact_change"] is ("phone number" in text)  # still noted next to a wrong address
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("text", "language", "note"),
+    [
+        ("tomorrow afternoon, use a different number 9876543210", "en", "contact number"),
+        ("kal dopahar ko, dusre number pe call karna", "hinglish", "contact number"),
+        ("कल दोपहर को, दूसरे नंबर पर कॉल करना", "hi", "संपर्क नंबर"),
+        ("நாளை மதியம், வேற நம்பர்ல கூப்பிடுங்க", "ta", "தொடர்பு எண்"),
+    ],
+)
+async def test_booking_notes_the_other_number_without_showing_it(text: str, language: str, note: str) -> None:
+    chat = Conversation()
+    asked = await chat.say(text, language, "reschedule", day_offset=1, slot="afternoon")
+    reply = asked["messages"][-1]["content"]
+    assert asked["awaiting_confirmation"] and asked["contact_change"] and note in reply
+    assert "9876543210" not in reply + str(chat.llm_calls)
+
+
+@pytest.mark.asyncio
+async def test_plain_booking_has_no_contact_note() -> None:
+    asked = await Conversation().say("tomorrow evening", intent="reschedule", day_offset=1, slot="evening")
+    assert not asked["contact_change"] and "contact number" not in asked["messages"][-1]["content"]

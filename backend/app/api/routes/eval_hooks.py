@@ -87,7 +87,7 @@ async def _import_shipment(database: Database, tms_client: TMSClient, awb: str, 
         events = []
     if events:
         event = next((e for e in events if str(e.get("status")).lower() == "open"), events[0])
-        await save_event(database, event)
+        await save_event(database, event, closed=str(event.get("status")).lower() == "closed")
     else:
         event = {}
     # The event wins; the shipment fills in what it does not have.

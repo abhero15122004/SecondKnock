@@ -81,7 +81,7 @@ curl.exe http://localhost:8000/health
 docker compose down                  # add -v to delete the data too
 ```
 
-The containers use their own MongoDB and Redis addresses and ignore the `localhost` ones in `.env`. The frontend container runs the Vite development server, which is fine for a pilot but not for production.
+The containers use their own MongoDB and Redis addresses and ignore the `localhost` ones in `.env`. The frontend container serves the built site with nginx on any domain name, on port 5173 or the host's `PORT`. `VITE_API_BASE_URL` and `VITE_APP_API_KEY` become part of the build, so run `docker compose up --build` after changing them.
 
 ## Configuration
 

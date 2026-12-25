@@ -37,7 +37,7 @@ Each run replaces `evaluation/eval_report.json` and `docs/eval_report.md`. Anoth
 | `evaluation/changed_mind_conversations.jsonl` | 22 customers who change their mind. Also tuned on |
 | `evaluation/unseen_eval.jsonl` | 30 harder cases: mixed languages, vague times, Sundays, "my brother ordered it", STOP and discount wording |
 
-Report the first live score of the unseen set as it is. Once the agent is changed because of these cases, they are no longer unseen. A case can set `now` to move its date, for example to a Saturday.
+The first live score of the unseen set was 29 of 30 (24 December 2026, [report](../docs/unseen_eval_report.md)). The one failure, a "don't call, just come" read as STOP, was fixed afterwards, so later scores on this file are no longer unseen. A case can set `now` to move its date, for example to a Saturday.
 
 ## Reading the results
 

@@ -52,5 +52,6 @@ class AgentState(TypedDict, total=False):
     outcome: Outcome | None
     status: ResolutionStatus
     human_takeover: bool
+    contact_change: bool  # they gave or asked for another phone number, which a person has to update
     opted_out: bool
     last_error: str | None

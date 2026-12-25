@@ -32,9 +32,9 @@ def _public_shipment(shipment: dict[str, Any]) -> dict[str, Any]:
 
 
 def _needs_human(shipment: dict[str, Any], conversation: dict[str, Any] | None) -> bool:
-    """The rule of the `needs_human` filter: a person has taken over, or the case was escalated."""
+    """The rule of the `needs_human` filter: flagged for a person, taken over by one, or escalated."""
     chat = conversation or {}
-    return bool(chat.get("human_takeover")) or "escalated" in (chat.get("status"), shipment.get("status"))
+    return bool(chat.get("human_takeover") or chat.get("needs_human")) or "escalated" in (chat.get("status"), shipment.get("status"))
 
 
 class TakeoverRequest(BaseModel):
@@ -53,7 +53,7 @@ async def list_shipments(
     ndr_reason: str | None = None,
     language: Language | None = None,
     status: str | None = None,
-    needs_human: Annotated[bool, Query(description="Only escalated cases and human takeovers")] = False,
+    needs_human: Annotated[bool, Query(description="Only cases flagged for a person, escalated or taken over")] = False,
     date_from: Annotated[date | None, Query(description="First day, IST")] = None,
     date_to: Annotated[date | None, Query(description="Last day, IST, included")] = None,
     limit: Annotated[int, Query(ge=1, le=100)] = 20,
@@ -84,7 +84,7 @@ async def list_shipments(
 
     try:
         if needs_human:
-            waiting = {"$or": [{"human_takeover": True}, {"status": "escalated"}]}
+            waiting = {"$or": [{"human_takeover": True}, {"needs_human": True}, {"status": "escalated"}]}
             chats = await database["conversations"].find(waiting, {"awb": 1}).to_list(length=None)
             awbs = sorted({chat["awb"] for chat in chats if chat.get("awb")})
             clauses.append({"$or": [{"status": "escalated"}, {"awb": {"$in": awbs}}]})

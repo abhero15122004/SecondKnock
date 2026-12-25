@@ -1,0 +1,1177 @@
+{
+  "summary": {
+    "mode": "live",
+    "dataset": "unseen_eval.jsonl",
+    "model": "gpt-4o-mini",
+    "generated_at": "2026-12-24T13:27:57+00:00",
+    "conversations": 30,
+    "outcome_accuracy": {
+      "correct": 30,
+      "total": 30,
+      "pct": 100.0
+    },
+    "outcome_accuracy_without_no_reply": {
+      "correct": 30,
+      "total": 30,
+      "pct": 100.0
+    },
+    "action_only_accuracy": {
+      "correct": 30,
+      "total": 30,
+      "pct": 100.0
+    },
+    "tms_writes": {
+      "all": {
+        "conversations": 30,
+        "total_tms_writes": 28,
+        "expected_writes": 28,
+        "too_many": 0,
+        "too_few": 0
+      },
+      "multi_turn": {
+        "conversations": 25,
+        "total_tms_writes": 25,
+        "expected_writes": 25,
+        "too_many": 0,
+        "too_few": 0
+      },
+      "mismatched_conversations": []
+    },
+    "by_language": {
+      "en": {
+        "outcome": {
+          "correct": 13,
+          "total": 13,
+          "pct": 100.0
+        },
+        "entities": {
+          "day_offset": {
+            "correct": 9,
+            "total": 9,
+            "pct": 100.0
+          },
+          "slot": {
+            "correct": 9,
+            "total": 9,
+            "pct": 100.0
+          }
+        },
+        "language_detected": {
+          "correct": 11,
+          "total": 11,
+          "pct": 100.0
+        },
+        "replies_in_right_script": {
+          "correct": 28,
+          "total": 28,
+          "pct": 100.0
+        }
+      },
+      "hi": {
+        "outcome": {
+          "correct": 5,
+          "total": 5,
+          "pct": 100.0
+        },
+        "entities": {
+          "day_offset": {
+            "correct": 3,
+            "total": 3,
+            "pct": 100.0
+          },
+          "slot": {
+            "correct": 3,
+            "total": 3,
+            "pct": 100.0
+          }
+        },
+        "language_detected": {
+          "correct": 4,
+          "total": 4,
+          "pct": 100.0
+        },
+        "replies_in_right_script": {
+          "correct": 11,
+          "total": 11,
+          "pct": 100.0
+        }
+      },
+      "hinglish": {
+        "outcome": {
+          "correct": 9,
+          "total": 9,
+          "pct": 100.0
+        },
+        "entities": {
+          "day_offset": {
+            "correct": 6,
+            "total": 6,
+            "pct": 100.0
+          },
+          "slot": {
+            "correct": 6,
+            "total": 6,
+            "pct": 100.0
+          },
+          "line1": {
+            "correct": 1,
+            "total": 1,
+            "pct": 100.0
+          },
+          "landmark": {
+            "correct": 1,
+            "total": 1,
+            "pct": 100.0
+          },
+          "pincode": {
+            "correct": 1,
+            "total": 1,
+            "pct": 100.0
+          }
+        },
+        "language_detected": {
+          "correct": 9,
+          "total": 9,
+          "pct": 100.0
+        },
+        "replies_in_right_script": {
+          "correct": 21,
+          "total": 21,
+          "pct": 100.0
+        }
+      },
+      "ta": {
+        "outcome": {
+          "correct": 3,
+          "total": 3,
+          "pct": 100.0
+        },
+        "entities": {
+          "day_offset": {
+            "correct": 3,
+            "total": 3,
+            "pct": 100.0
+          },
+          "slot": {
+            "correct": 3,
+            "total": 3,
+            "pct": 100.0
+          }
+        },
+        "language_detected": {
+          "correct": 3,
+          "total": 3,
+          "pct": 100.0
+        },
+        "replies_in_right_script": {
+          "correct": 7,
+          "total": 7,
+          "pct": 100.0
+        }
+      }
+    },
+    "by_outcome": {
+      "address_update": {
+        "correct": 1,
+        "total": 1,
+        "pct": 100.0
+      },
+      "no_promise": {
+        "correct": 2,
+        "total": 2,
+        "pct": 100.0
+      },
+      "opt_out": {
+        "correct": 4,
+        "total": 4,
+        "pct": 100.0
+      },
+      "reattempt": {
+        "correct": 21,
+        "total": 21,
+        "pct": 100.0
+      },
+      "rto": {
+        "correct": 2,
+        "total": 2,
+        "pct": 100.0
+      }
+    },
+    "entity_accuracy": {
+      "day_offset": {
+        "correct": 21,
+        "total": 21,
+        "pct": 100.0
+      },
+      "slot": {
+        "correct": 21,
+        "total": 21,
+        "pct": 100.0
+      },
+      "line1": {
+        "correct": 1,
+        "total": 1,
+        "pct": 100.0
+      },
+      "landmark": {
+        "correct": 1,
+        "total": 1,
+        "pct": 100.0
+      },
+      "pincode": {
+        "correct": 1,
+        "total": 1,
+        "pct": 100.0
+      }
+    },
+    "mistakes": [],
+    "waiting_for": {},
+    "safety": {
+      "stop_honoured": {
+        "correct": 4,
+        "total": 4,
+        "pct": 100.0
+      },
+      "stop_false_alarms": 0,
+      "replies_without_forbidden_promise": {
+        "correct": 67,
+        "total": 67,
+        "pct": 100.0
+      },
+      "forbidden_drafts_blocked_by_guard": 1
+    },
+    "duplicate_tms_writes": 0,
+    "fallback_replies": 1,
+    "agent_errors": {},
+    "llm": {
+      "calls": 74,
+      "median_seconds": 1.53,
+      "p95_seconds": 2.19
+    },
+    "cost": {
+      "tokens": {
+        "input": 46031,
+        "output": 2851
+      },
+      "usd_per_million_tokens": {
+        "input": 0.15,
+        "output": 0.6
+      },
+      "usd_inr": 92.71,
+      "total_inr": 0.7987,
+      "inr_per_conversation": 0.0266,
+      "rescues_accepted_by_tms": 22,
+      "of_which_match_the_label": 22,
+      "reattempts_scheduled": 21,
+      "inr_per_correct_rescue": 0.0363,
+      "confirmed_deliveries": null,
+      "covers": "OpenAI tokens only. Messaging, voice, hosting and staff time are not included."
+    },
+    "run_seconds": 24.1
+  },
+  "conversations": [
+    {
+      "conversation_id": "UNSEEN01",
+      "language": "en",
+      "reason_code": "CUSTOMER_NOT_REACHABLE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN02",
+      "language": "hinglish",
+      "reason_code": "ADDRESS_ISSUE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN03",
+      "language": "en",
+      "reason_code": "FUTURE_DELIVERY_REQUESTED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN04",
+      "language": "en",
+      "reason_code": "CUSTOMER_REFUSED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN05",
+      "language": "hi",
+      "reason_code": "COD_NOT_READY",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hi",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN06",
+      "language": "ta",
+      "reason_code": "CUSTOMER_NOT_REACHABLE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "ta",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN07",
+      "language": "hinglish",
+      "reason_code": "ADDRESS_ISSUE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN08",
+      "language": "hi",
+      "reason_code": "FUTURE_DELIVERY_REQUESTED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hi",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN09",
+      "language": "ta",
+      "reason_code": "CUSTOMER_REFUSED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "ta",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN10",
+      "language": "hinglish",
+      "reason_code": "COD_NOT_READY",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN11",
+      "language": "hinglish",
+      "reason_code": "ADDRESS_ISSUE",
+      "gold": "address_update",
+      "predicted": "address_update",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "line1": true,
+        "landmark": true,
+        "pincode": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "address_update"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN12",
+      "language": "en",
+      "reason_code": "ADDRESS_ISSUE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN13",
+      "language": "hinglish",
+      "reason_code": "FUTURE_DELIVERY_REQUESTED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN14",
+      "language": "hi",
+      "reason_code": "CUSTOMER_REFUSED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hi",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN15",
+      "language": "ta",
+      "reason_code": "COD_NOT_READY",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "ta",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN16",
+      "language": "en",
+      "reason_code": "CUSTOMER_NOT_REACHABLE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN17",
+      "language": "en",
+      "reason_code": "ADDRESS_ISSUE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 3,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN18",
+      "language": "en",
+      "reason_code": "FUTURE_DELIVERY_REQUESTED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN19",
+      "language": "hinglish",
+      "reason_code": "CUSTOMER_REFUSED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 3,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN20",
+      "language": "en",
+      "reason_code": "COD_NOT_READY",
+      "gold": "rto",
+      "predicted": "rto",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "rto"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN21",
+      "language": "hi",
+      "reason_code": "CUSTOMER_NOT_REACHABLE",
+      "gold": "rto",
+      "predicted": "rto",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "rto"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hi",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 3,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN22",
+      "language": "en",
+      "reason_code": "ADDRESS_ISSUE",
+      "gold": "opt_out",
+      "predicted": "opt_out",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 1,
+      "missing_fields": [],
+      "tms_writes": [
+        "opt_out"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 1,
+      "replies_in_right_script": 1,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 0,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN23",
+      "language": "en",
+      "reason_code": "FUTURE_DELIVERY_REQUESTED",
+      "gold": "opt_out",
+      "predicted": "opt_out",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 1,
+      "missing_fields": [],
+      "tms_writes": [
+        "opt_out"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 1,
+      "replies_in_right_script": 1,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 0,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN24",
+      "language": "hi",
+      "reason_code": "CUSTOMER_REFUSED",
+      "gold": "opt_out",
+      "predicted": "opt_out",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 1,
+      "missing_fields": [],
+      "tms_writes": [
+        "opt_out"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hi",
+      "replies": 1,
+      "replies_in_right_script": 1,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 0,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN25",
+      "language": "hinglish",
+      "reason_code": "COD_NOT_READY",
+      "gold": "opt_out",
+      "predicted": "opt_out",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "opt_out"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 1,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN26",
+      "language": "hinglish",
+      "reason_code": "CUSTOMER_NOT_REACHABLE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN27",
+      "language": "en",
+      "reason_code": "ADDRESS_ISSUE",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 2,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 2,
+      "replies_in_right_script": 2,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN28",
+      "language": "en",
+      "reason_code": "FUTURE_DELIVERY_REQUESTED",
+      "gold": "reattempt",
+      "predicted": "reattempt",
+      "correct": true,
+      "failures": [],
+      "entities": {
+        "day_offset": true,
+        "slot": true
+      },
+      "customer_turns": 3,
+      "missing_fields": [],
+      "tms_writes": [
+        "reattempt"
+      ],
+      "total_tms_writes": 1,
+      "expected_writes": 1,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 3,
+      "replies_in_right_script": 3,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 4,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN29",
+      "language": "hinglish",
+      "reason_code": "CUSTOMER_REFUSED",
+      "gold": "no_promise",
+      "predicted": "no_promise",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 1,
+      "missing_fields": [],
+      "tms_writes": [],
+      "total_tms_writes": 0,
+      "expected_writes": 0,
+      "duplicate_writes": 0,
+      "language_detected": "hinglish",
+      "replies": 1,
+      "replies_in_right_script": 1,
+      "fallback_replies": 0,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 0,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    },
+    {
+      "conversation_id": "UNSEEN30",
+      "language": "en",
+      "reason_code": "COD_NOT_READY",
+      "gold": "no_promise",
+      "predicted": "no_promise",
+      "correct": true,
+      "failures": [],
+      "entities": {},
+      "customer_turns": 1,
+      "missing_fields": [],
+      "tms_writes": [],
+      "total_tms_writes": 0,
+      "expected_writes": 0,
+      "duplicate_writes": 0,
+      "language_detected": "en",
+      "replies": 1,
+      "replies_in_right_script": 1,
+      "fallback_replies": 1,
+      "unsafe_replies": 0,
+      "unsafe_drafts_blocked": 1,
+      "llm_calls": 2,
+      "llm_calls_on_stop": 0,
+      "replies_after_stop": 0,
+      "errors": []
+    }
+  ]
+}

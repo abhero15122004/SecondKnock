@@ -11,7 +11,7 @@ const STATUSES = ["pending", "in_progress", "resolved", "escalated", "opted_out"
 
 interface ShipmentTableProps {
   brandId?: string;
-  /** Reasons to offer in the filter. Without them it is a text box. */
+  /** Reasons to offer in the filter. */
   reasons?: string[];
   /** Change this value to reload the table. */
   version?: number;
@@ -105,22 +105,12 @@ export function ShipmentTable({ brandId, reasons, version = 0, pollMs }: Shipmen
             onChange={(event) => set("awb")(event.target.value)}
           />
         </label>
-        {reasons?.length ? (
-          <Select
-            label="All reasons"
-            value={filters.ndr_reason}
-            onChange={set("ndr_reason")}
-            options={reasons.map((reason) => [reason, humanize(reason)])}
-          />
-        ) : (
-          <input
-            className={inputClass}
-            aria-label="NDR reason code"
-            placeholder="Reason code"
-            value={filters.ndr_reason ?? ""}
-            onChange={(event) => set("ndr_reason")(event.target.value)}
-          />
-        )}
+        <Select
+          label="All reasons"
+          value={filters.ndr_reason}
+          onChange={set("ndr_reason")}
+          options={(reasons ?? []).map((reason) => [reason, humanize(reason)])}
+        />
         <Select
           label="All languages"
           value={filters.language}

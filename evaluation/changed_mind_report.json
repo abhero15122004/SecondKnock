@@ -3,7 +3,7 @@
     "mode": "live",
     "dataset": "changed_mind_conversations.jsonl",
     "model": "gpt-4o-mini",
-    "generated_at": "2026-12-24T06:34:59+00:00",
+    "generated_at": "2026-12-24T13:22:14+00:00",
     "conversations": 22,
     "outcome_accuracy": {
       "correct": 22,
@@ -265,29 +265,29 @@
     "agent_errors": {},
     "llm": {
       "calls": 65,
-      "median_seconds": 1.48,
-      "p95_seconds": 1.87
+      "median_seconds": 1.61,
+      "p95_seconds": 2.3
     },
     "cost": {
       "tokens": {
-        "input": 42570,
-        "output": 2636
+        "input": 45004,
+        "output": 2650
       },
       "usd_per_million_tokens": {
         "input": 0.15,
         "output": 0.6
       },
       "usd_inr": 92.71,
-      "total_inr": 0.7386,
-      "inr_per_conversation": 0.0336,
+      "total_inr": 0.7733,
+      "inr_per_conversation": 0.0351,
       "rescues_accepted_by_tms": 18,
       "of_which_match_the_label": 18,
       "reattempts_scheduled": 15,
-      "inr_per_correct_rescue": 0.041,
+      "inr_per_correct_rescue": 0.043,
       "confirmed_deliveries": null,
       "covers": "OpenAI tokens only. Messaging, voice, hosting and staff time are not included."
     },
-    "run_seconds": 35.8
+    "run_seconds": 45.6
   },
   "conversations": [
     {
@@ -341,7 +341,7 @@
       "total_tms_writes": 1,
       "expected_writes": 1,
       "duplicate_writes": 0,
-      "language_detected": "en",
+      "language_detected": "hinglish",
       "replies": 3,
       "replies_in_right_script": 3,
       "fallback_replies": 0,
@@ -465,7 +465,7 @@
       "total_tms_writes": 1,
       "expected_writes": 1,
       "duplicate_writes": 0,
-      "language_detected": "hinglish",
+      "language_detected": "en",
       "replies": 3,
       "replies_in_right_script": 3,
       "fallback_replies": 0,

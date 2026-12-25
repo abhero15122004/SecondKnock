@@ -367,7 +367,7 @@ async def test_answer_to_the_opening_message(api, db, published) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "extra", [{"opted_out": True}, {"status": "resolved"}, {"status": "delivered"}]
+    "extra", [{"opted_out": True}, {"status": "resolved", "opted_out": True}, {"status": "delivered"}]
 )
 async def test_start_respects_finished_and_opted_out_shipments(api, db, published, extra) -> None:
     seed(db, "A1", **extra)
@@ -390,7 +390,7 @@ async def test_start_keeps_existing_chat_and_takeover(api, db, published) -> Non
 @pytest.mark.parametrize("language", list(Language))
 @pytest.mark.parametrize(
     ("code", "differs"),
-    [("CUSTOMER_UNAVAILABLE", True), ("COD-not ready", True), ("Refused by customer", True),
+    [("CUSTOMER_UNAVAILABLE", True), ("CUSTOMER_NOT_REACHABLE", True), ("COD-not ready", True), ("Refused by customer", True),
      ("FUTURE_DELIVERY", True), ("SOMETHING_NEW", False), (None, False)],
 )
 def test_opening_text_is_safe_in_every_language(language, code, differs) -> None:

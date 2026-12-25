@@ -56,6 +56,7 @@ def make_load(database: AsyncDatabase) -> LoadFn:
         conversation = await database["conversations"].find_one({"conversation_id": conversation_id})
         if conversation:
             snapshot["human_takeover"] = bool(conversation.get("human_takeover"))
+            snapshot["contact_change"] = bool(conversation.get("contact_change"))
             snapshot["opted_out"] = bool(conversation.get("opted_out") or snapshot.get("opted_out"))
         return snapshot or None
 
@@ -79,6 +80,8 @@ def make_save(database: AsyncDatabase, customer_key: str | None = None) -> SaveF
             (changes if snapshot[flag] else defaults)[flag] = snapshot[flag]
         if snapshot["status"] == "escalated":
             changes |= {"escalated_at": now, "needs_human": True}
+        if snapshot.get("contact_change"):  # the agent goes on, but a person has to update the number
+            changes |= {"contact_change": True, "needs_human": True}
         await database["conversations"].update_one(
             {"conversation_id": conversation_id}, {"$set": changes, "$setOnInsert": defaults}, upsert=True
         )
