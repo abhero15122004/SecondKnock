@@ -107,21 +107,19 @@ async def test_start_reads_tms_and_returns_the_opening(api, db, tms) -> None:
 
 
 @pytest.mark.asyncio
-async def test_message_waits_for_the_tms_write(api, db, tms) -> None:
+async def test_message_waits_for_the_tms_write(api, db, tms, monkeypatch) -> None:
+    # On a Saturday "tomorrow" is a Sunday, and the agent would ask for another day.
+    monkeypatch.setattr("app.agent.nodes.validate_reattempt_date", lambda *_: ValidationResult(is_valid=True))
     conversation_id = (await start(api))["conversation_id"]
     await say(api, conversation_id, "tomorrow evening")
     tms.schedule_reattempt.assert_not_awaited()  # only read back so far
     response = await say(api, conversation_id, "yes")
-    # "tomorrow" is a Sunday on Saturdays, when the agent must ask again instead.
     operations = db["tms_operations"].docs
     assert response.status_code == 200 and set(response.json()) == {"messages"}
     [reply] = response.json()["messages"]
     assert set(reply) == {"text"} and reply["text"]
-    if operations:
-        assert operations[0]["status"] == "SUCCEEDED"
-        assert tms.schedule_reattempt.await_args.kwargs["api_key"] == KEY
-    else:
-        assert "sunday_not_allowed" in str(db["agent_states"].docs)
+    assert operations[0]["status"] == "SUCCEEDED"
+    assert tms.schedule_reattempt.await_args.kwargs["api_key"] == KEY
     assert db["reminders"].docs == []
 
 
