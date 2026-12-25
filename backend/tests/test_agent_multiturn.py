@@ -809,3 +809,69 @@ async def test_abuse_closes_when_the_llm_is_down() -> None:
     chat.graph = compile_agent_graph(broken, chat._load, chat._save, chat._execute)
     result = await chat.say("You idiots, deliver tomorrow evening")
     assert result["outcome"].action is ActionType.CLOSE_POLITELY and chat.writes == []
+
+
+# --- Wrong pincode -----------------------------------------------------------
+
+
+async def _asked_for_pincode() -> Conversation:
+    chat = Conversation()
+    result = await chat.say(
+        "Address is wrong, it is 108, Civil Lines, Bengaluru", intent="address_correction",
+        address_line1="[ADDRESS_1]", city="Bengaluru",
+    )
+    assert result["missing_fields"] == ["pincode"]
+    assert "provided is invalid" not in chat.reply_prompt  # none was given yet
+    return chat
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("label", ["address_correction", "other", "status_enquiry", "reschedule"])
+@pytest.mark.parametrize(("text", "extracted"), [
+    ("56004", "56004"), ("56004", None), ("5600431", "560043"), ("pincode is 5600", "5600"), ("056004", "056004"),
+])
+async def test_wrong_pincode_is_asked_again(monkeypatch, text, extracted, label) -> None:
+    chat = await _asked_for_pincode()
+    monkeypatch.setitem(REPLIES, "en", "Thank you! We will proceed with the delivery to pincode 56004.")
+    result = await chat.say(text, intent=label, pincode=extracted)
+    reply = result["messages"][-1]["content"]
+    assert "valid 6-digit pincode" in reply and "proceed with" not in reply
+    assert "The pincode provided is invalid or incomplete." in chat.reply_prompt
+    assert result["missing_fields"] == ["pincode"] and result["entities"].pincode is None
+    assert result["entities"].address_line1 == "108, Civil Lines" and chat.writes == []
+
+    fixed = await chat.say("560043", pincode="560043")
+    assert fixed["pending_action"].action is ActionType.ADDRESS_UPDATE
+    assert fixed["entities"].pincode == "560043"
+
+
+@pytest.mark.asyncio
+async def test_good_llm_reply_to_a_wrong_pincode_is_kept(monkeypatch) -> None:
+    chat = await _asked_for_pincode()
+    good = "Sorry, a pincode must have 6 digits. Could you send the correct one?"
+    monkeypatch.setitem(REPLIES, "en", good)
+    assert (await chat.say("56004", pincode="56004"))["messages"][-1]["content"] == good
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("language", "text", "six"), [
+    ("hi", "पिनकोड 56004 है", "6 अंकों"), ("hinglish", "pincode 56004 hai", "6-digit"), ("ta", "பின்கோடு 56004", "6 இலக்க"),
+])
+async def test_wrong_pincode_in_other_languages(language, text, six) -> None:
+    chat = Conversation()
+    result = await chat.say(text, language, "address_correction", pincode="56004")
+    assert result["language"] is Language(language) and six in result["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("reply", "kept"), [
+    ("Your delivery is confirmed for tomorrow.", False),
+    ("We will proceed with the delivery.", False),
+    ("Once confirmed, we will book it. Which time slot suits you?", True),
+    ("Morning, afternoon or evening?", True),
+])
+async def test_reply_cannot_claim_success_while_a_detail_is_missing(monkeypatch, reply, kept) -> None:
+    monkeypatch.setitem(REPLIES, "en", reply)
+    result = await Conversation().say("tomorrow please", intent="reschedule", day_offset=1)
+    assert result["missing_fields"] == ["slot"]
+    assert result["messages"][-1]["content"] == (reply if kept else "Please send: time slot.")

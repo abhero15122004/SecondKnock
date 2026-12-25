@@ -273,6 +273,67 @@ _PINCODE_CITIES = {
 }
 
 
+_VALID_PINCODE_RE = re.compile(r"(?<!\d)(?![0०])\d{3}[ -]?\d{3}(?!\d)")
+# A message of only digits, digits after the word "pincode", or a lone group of 5 or 7 digits.
+_PINCODE_TRY_RE = re.compile(
+    r"\A\W*(?P<only>\d(?: ?\d){2,8})\W*\Z"
+    r"|(?:\bpin(?: ?code)?|पिन(?: ?कोड)?|பின்(?: ?கோடு?)?)\W*(?:(?:is|no|number|hai|है)\W+)?(?P<named>\d(?:[ -]?\d)*)"
+    r"|(?<!\d)(?P<odd>\d{5}|\d{7})(?!\d)",
+    re.IGNORECASE,
+)
+_SIX_RE = re.compile(r"(?<!\d)6(?!\d)|\bsix\b|\bch+a?he?\b|छह|छः|ஆறு", re.IGNORECASE)
+# A reply that says the request went through.
+_CLAIM_RE = re.compile(
+    r"\bproceed(?:ing)? with\b|\bconfirmed\b|\bupdated\b|\b(?:confirm|update) (?:ho|kar) (?:ga|di|chuk)\w*"
+    r"|(?:अपडेट|कन्फर्म) (?:हो|कर) (?:ग|दि|दी|चुक)|पुष्टि हो|புதுப்பிக்கப்பட்ட|உறுதி செய்யப்பட்ட",
+    re.IGNORECASE,
+)
+_ASK_RE = re.compile(
+    r"\?|\b(?:please|share|send|tell|provide|kripya|bata\w*|bhej\w*)\b|कृपया|बता|भेज|தயவு|சொல்|அனுப்ப|பகிர", re.IGNORECASE
+)
+_FIELD_RES = {
+    field: re.compile(pattern, re.IGNORECASE)
+    for field, pattern in {
+        "date": r"\b(?:date|day|when|din|kab|tareekh|tarikh)\b|तारीख|दिन|कब|தேதி|நாள்",
+        "slot": r"\b(?:slot|time|morning|afternoon|evening|samay)\b|समय|स्लॉट|நேர",
+        "address_line1": r"\b(?:address|house|flat|street|pata)\b|पता|முகவரி",
+        "landmark": r"\blandmark\b|लैंडमार्क|அடையாள",
+        "city": r"\b(?:city|shehar)\b|शहर|நகர",
+        "pincode": r"\bpin(?: ?code)?\b|पिन|பின்",
+    }.items()
+}
+_FIELD_NAMES: dict[Language, dict[str, str]] = {
+    Language.EN: {
+        "date": "delivery date", "slot": "time slot", "address_line1": "house number and street",
+        "landmark": "landmark", "city": "city", "pincode": "valid 6-digit pincode",
+    },
+    Language.HI: {
+        "date": "डिलीवरी की तारीख", "slot": "समय", "address_line1": "मकान नंबर और सड़क",
+        "landmark": "लैंडमार्क", "city": "शहर", "pincode": "सही 6 अंकों का पिनकोड",
+    },
+    Language.HINGLISH: {
+        "date": "delivery ki date", "slot": "time slot", "address_line1": "house number aur street",
+        "landmark": "landmark", "city": "city", "pincode": "sahi 6-digit pincode",
+    },
+    Language.TA: {
+        "date": "டெலிவரி தேதி", "slot": "நேரம்", "address_line1": "வீட்டு எண் மற்றும் தெரு",
+        "landmark": "அடையாளம்", "city": "நகரம்", "pincode": "சரியான 6 இலக்க பின்கோடு",
+    },
+}
+_WRONG_PINCODE_REPLIES: dict[Language, str] = {
+    Language.EN: "That pincode does not look right, it must have 6 digits.",
+    Language.HI: "यह पिनकोड सही नहीं लग रहा, इसमें 6 अंक होने चाहिए।",
+    Language.HINGLISH: "Yeh pincode sahi nahi lag raha, isme 6 digits hone chahiye.",
+    Language.TA: "இந்த பின்கோடு சரியாக இல்லை, அதில் 6 இலக்கங்கள் இருக்க வேண்டும்.",
+}
+_ASK_REPLIES: dict[Language, str] = {
+    Language.EN: "Please send: {fields}.",
+    Language.HI: "कृपया भेजें: {fields}।",
+    Language.HINGLISH: "Please bhejein: {fields}.",
+    Language.TA: "தயவுசெய்து அனுப்பவும்: {fields}.",
+}
+
+
 class Extraction(BaseModel):
     """Structured LLM output for one customer turn."""
 
@@ -488,11 +549,25 @@ def resolve_date(text: str, entities: ExtractedEntities, now: datetime) -> str |
     return (now + timedelta(days=offset)).date().isoformat() if 0 <= offset <= 365 else None
 
 
+def _is_wrong_pincode(text: str) -> bool:
+    """Return True when the customer typed a pincode that does not have 6 digits, such as "56004"."""
+    if _VALID_PINCODE_RE.search(text) or not (match := _PINCODE_TRY_RE.search(text)):
+        return False
+    digits = re.sub(r"\D", "", match[match.lastgroup])
+    return len(digits) != 6 or digits[0] in "0०"
+
+
+def _sent_wrong_pincode(state: AgentState) -> bool:
+    """Return True when a pincode is still missing because the one in this turn is not valid."""
+    return "pincode" in (state.get("missing_fields") or ()) and _is_wrong_pincode(_customer_text(state))
+
+
 def _clean_entities(
     entities: ExtractedEntities, text: str, masked: str, token_map: dict[str, str], now: datetime
 ) -> dict[str, Any]:
     """Return only the usable fields stated in this turn."""
-    pincode = re.sub(r"\D", "", entities.pincode or "")
+    # The LLM may shorten "5600431" to a pincode that looks valid.
+    pincode = "" if _is_wrong_pincode(text) else re.sub(r"\D", "", entities.pincode or "")
     line, landmark = split_landmark(entities.address_line1, entities.landmark)
     landmark, city = restore_tokens(landmark, token_map), restore_tokens(entities.city, token_map)
     found = {
@@ -522,8 +597,16 @@ def _reply_task(state: AgentState) -> str:
     errors = ", ".join(validation.errors) if validation else ""
     if missing := state.get("missing_fields"):
         known = [name for name, value in entities.model_dump().items() if value and name not in missing]
+        pincode = ""
+        if _sent_wrong_pincode(state):
+            pincode = (
+                "The pincode provided is invalid or incomplete. Politely tell the customer it must be a 6-digit "
+                "pincode and ask for a valid 6-digit pincode. Do NOT say you will proceed with delivery. "
+            )
+        elif "pincode" in missing:
+            pincode = "Ask for a valid 6-digit pincode. Do NOT say you will proceed with delivery. "
         return (
-            f"Ask only for: {', '.join(missing)}. Problem: {errors}. "
+            f"{pincode}Ask only for: {', '.join(missing)}. Problem: {errors}. "
             f"Already known, do not ask: {', '.join(known) or 'none'}. "
             "Dates must be within 3 days from today and not a Sunday."
         )
@@ -785,7 +868,7 @@ async def llm_extract(state: AgentState, llm: LLMCallable = openai_llm) -> Agent
     elif awaiting and unclear:
         # Without new details, a "no" drops the action and anything else gets the read-back again.
         intent = Intent.OTHER if _NO_RE.match(text) and not found else pending
-    elif pending and intent is Intent.OTHER:
+    elif pending and (intent is Intent.OTHER or (not found and _sent_wrong_pincode(state))):
         intent = pending
     elif pending is Intent.ADDRESS_CORRECTION and intent is Intent.LANDMARK:
         intent = pending
@@ -980,6 +1063,24 @@ def _is_sendable(reply: Any, language: Language) -> bool:
     return _script_language(reply) is expected and guard_outbound_reply(reply)[0]
 
 
+def _ignores_missing(state: AgentState, reply: Any) -> bool:
+    """Return True when the reply claims success, or skips the wrong pincode, while details are missing."""
+    missing = state.get("missing_fields")
+    if not missing:
+        return False
+    claims = isinstance(reply, str) and bool(_CLAIM_RE.search(reply))
+    if _sent_wrong_pincode(state):
+        return claims or not isinstance(reply, str) or not _SIX_RE.search(reply)
+    return claims and not (_ASK_RE.search(reply) and any(_FIELD_RES[field].search(reply) for field in missing))
+
+
+def _clarification(state: AgentState, language: Language) -> str:
+    """Ask for the missing details in fixed words."""
+    fields = ", ".join(_FIELD_NAMES[language][field] for field in state["missing_fields"])
+    ask = _ASK_REPLIES[language].format(fields=fields)
+    return f"{_WRONG_PINCODE_REPLIES[language]} {ask}" if _sent_wrong_pincode(state) else ask
+
+
 async def reply_generator(state: AgentState, llm: LLMCallable = openai_llm) -> AgentState:
     """Write a guarded reply in the customer's language. An opt-out already has its last message."""
     if state["opted_out"]:
@@ -1015,7 +1116,10 @@ async def reply_generator(state: AgentState, llm: LLMCallable = openai_llm) -> A
         except Exception as exc:
             logger.warning("reply_generator failed: %s", type(exc).__name__)
             error = f"reply_generator:{type(exc).__name__}"
-    content = reply.strip() if _is_sendable(reply, language) else FALLBACK_REPLIES[language]
+    if _ignores_missing(state, reply):
+        content = _clarification(state, language)
+    else:
+        content = reply.strip() if _is_sendable(reply, language) else FALLBACK_REPLIES[language]
     return {
         "messages": [*state["messages"], {"role": "assistant", "content": content}],
         "last_error": error,
